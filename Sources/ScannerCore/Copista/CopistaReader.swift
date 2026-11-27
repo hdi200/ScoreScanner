@@ -122,6 +122,8 @@ extension Copista {
     var revised: [Int: [Double]] = [:]
     /// Bars filled with rhythm slashes (`Slashes.bars`), by layout staff and bar: how many slashes were found.
     var slashBars: [Int: [Int: Int]] = [:]
+    /// Layout staves whose opening clef is followed by bare paper (`Writer.bareKeyStaves`); empty when unknown.
+    var bareKeyStaves: Set<Int> = []
     init(layout: Layout, tok: [Int: Tok], classes: [String]) { self.layout = layout; self.tok = tok; self.classes = classes }
   }
 

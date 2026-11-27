@@ -610,7 +610,9 @@ extension Copista {
                          ensemble: Bool = true) -> BarState {
       var state = prev
       if let r = rd.tok[rd.layout.staves[staff].bars[bar]], r.hasBarHeads {
-        if let k = r.key, first || k == prev.key || keySignatureSeen(rd, staff, bar) { state.key = k }
+        if let k = r.key, first || k == prev.key || keySignatureSeen(rd, staff, bar) {
+          state.key = first && k != 0 && keyBorrowed(rd, staff, bar) ? 0 : k
+        }
         if let t = r.time { state.time = t }
         if let c = r.clef {
           // a page's first bar takes the reader's clef, but a lead sheet's (one or two parts) only turns into
@@ -653,6 +655,47 @@ extension Copista {
         e.alter = Vocab.keyAlter(step, state.key); e.stem = "none"
         return e
       }
+    }
+
+    /// Whether the reader gave a line's opening bar a key that no signature on it prints. Reading a system in
+    /// context, it can lend a staff the key of the staves around it: a Bb trumpet printed in C among concert Bb
+    /// parts was read in two flats. Taken as borrowed only when the paper after the staff's clef is bare (staff
+    /// lines only, `bareKeyStaves`) and the detector found key signatures on other staves of the system. The
+    /// detector alone is not enough: it missed a hand-copied big band chart's piano signature, ink and all.
+    static func keyBorrowed(_ rd: Reading, _ staff: Int, _ bar: Int) -> Bool {
+      let L = rd.layout
+      guard bar == 0, rd.bareKeyStaves.contains(staff), !keySignatureSeen(rd, staff, bar) else { return false }
+      let system = L.staves[staff].system
+      return L.staves.indices.contains { o in
+        o != staff && L.staves[o].system == system && keySignatureSeen(rd, o, 0)
+      }
+    }
+
+    /// The staves whose opening clef is followed by bare paper, staff lines and all but nothing upright, up to the
+    /// first thing printed after it: no room for a key signature, or room with none printed in it. Signs stand
+    /// out as columns darker than the region's palest by most of a staff space (a sharp's, flat's or natural's
+    /// stem); staff and ledger lines darken every column alike. A staff without a clef seen is never bare.
+    static func bareKeyStaves(_ rd: Reading, mask: Mask) -> Set<Int> {
+      let L = rd.layout
+      var out = Set<Int>()
+      let ends: Set<String> = ["note", "rest", "mRest", "meterSig", "keySig", "barLine", "timeSig"]
+      for (k, st) in L.staves.enumerated() where !st.bars.isEmpty {
+        let mine = L.syms.filter { $0.staff == k && $0.bar == 0 && isReal(rd, $0.i) }
+        guard let clef = mine.filter({ family(cls(rd, $0.i)) == "clef" && clefOfCls(cls(rd, $0.i)) != "perc" })
+          .min(by: { $0.box.0 < $1.box.0 }) else { continue }
+        let sp = st.sp
+        let barEnd = st.bars.count > 1 ? L.syms[st.bars[1]].box.0 : st.x1
+        let end = mine.filter { $0.box.0 > clef.box.2 && ends.contains(family(cls(rd, $0.i))) }.map(\.box.0).min() ?? barEnd
+        let x0 = max(0, Int(clef.box.2 + 0.3 * sp)), x1 = min(mask.width, Int(end - 0.3 * sp))
+        if x1 - x0 < Int(0.5 * sp) { out.insert(k); continue }
+        let y0 = max(0, Int(st.y0 - 0.5 * sp)), y1 = min(mask.height, Int(st.y1 + 0.5 * sp))
+        guard y1 > y0 else { continue }
+        let counts = (x0..<x1).map { x in (y0..<y1).reduce(0) { $0 + (mask[$1, x] ? 1 : 0) } }
+        let base = counts.min() ?? 0
+        let upright = counts.filter { Double($0 - base) >= 0.8 * sp }.count
+        if upright == 0 { out.insert(k) }
+      }
+      return out
     }
 
     static func keySignatureSeen(_ rd: Reading, _ staff: Int, _ bar: Int) -> Bool {

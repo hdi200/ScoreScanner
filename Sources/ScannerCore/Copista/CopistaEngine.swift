@@ -149,6 +149,7 @@ extension Copista {
         rd.revised = cuts
       }
       rd.slashBars = Slashes.bars(page, rd)
+      rd.bareKeyStaves = Writer.bareKeyStaves(rd, mask: mask)
       progress("Writing the score")
       return Page(xml: ScoreValidityMusicXML.repaired(Tidy.apply(Writer.write(rd, title: title, carriedMeter: carriedMeter))), reading: rd, detections: dets,
                   imgsz: imgsz)
