@@ -62,6 +62,27 @@ First pages with guitar chord diagrams over the voice staff. Seen on 0.1.24/0.1.
 | Slurs on cue notes read as grace notes, with no note after them in the bar, crash MuseScore and Aria on open (segfault laying out the slur) | Singin' in the Bathtub (BandMusic flute part, Nov 21) | fixed, uncommitted: those slurs are dropped (`dropDanglingGraceSlurs`); 3 Real Book pages lose 1-2 slur marks |
 | Verse labels ("1 & 4.") written as staff text | second song | stray text |
 
+## Nov 27: Queen piano-vocal-guitar PDFs and T8 Brazil (combo chart), test only
+
+Both from `~/Downloads/non working score/`. Seen on 0.1.26; the struck-out rows are fixed in 0.1.27 (`d3d4db9`, `d0d9212`).
+
+| Issue | Seen in | Effect |
+| --- | --- | --- |
+| ~~Parts of one bar carry different time signatures (one staff misread, or a part missing from a system skips its change)~~ | Love Of My Life, Killer Queen, Somebody To Love | fixed in 0.1.27 (`ScoreMeterAgreement`): all 20 open in MuseScore |
+| ~~Flat 1-bit scans tilted 1-1.4 degrees never straightened: staff lines lost, the whole page one system~~ | Tie Your Mother Down (8 parts), Somebody To Love (8) | fixed in 0.1.27: 2 and 3 parts |
+| ~~A Bb trumpet printed in C given its neighbours' two flats~~ | T8 Brazil, pages 1 and 4 | fixed in 0.1.27 |
+| Piano-only systems (no voice staff) become their own 2-staff part instead of joining Piano | Now I'm Here | an extra part |
+| Part names come out "Part N" | most Queen PDFs | no instrument names |
+| A two-line title keeps only its last line | Crazy Little Thing Called Love: "CALLED LOVE" | wrong title |
+| Many overfull "check bar" bars | Bohemian Rhapsody 43 of 126, Somebody To Love 39, Tie Your Mother Down 16 | odd meters in playback |
+| A key change mid-system lands on the next page's first bar | T8 Brazil bar 29 -> 31 (Tbn, Pno, Gtr, Bass); the sax gets -2 at 29 where 3 is printed | two bars in the wrong key |
+| Piano arpeggio squiggles read as accidentals (E#4, Fb4), voices split oddly | T8 Brazil | wrong notes |
+| A mid-score tempo ("♩ = 225") written as words, not a metronome mark | T8 Brazil | playback stays at the opening 140; Jack wants tempo handling watched |
+| A slash bass's flat lost (Dm/Bb read Dm/B) | T8 Brazil | wrong bass note |
+| A double-dotted half tied on read as a dotted half and a rest | T8 Brazil | note cut short |
+
+Correct as read: Crazy Little Thing and Save Me in 3 parts (a real backing-vocal staff on some systems).
+
 ## 0. Top priority: bars that hold more than their time signature
 
 Agreed with Jack, Nov 16 2026; partly built. Done: the validity pass (23a3d63) means MuseScore never refuses a
