@@ -4,6 +4,11 @@ extension Copista {
   static let straightenMinDegrees = 0.1, straightenMaxDegrees = 1.0
   /// The least a staff line must drift across the staves (in staff spaces) for the page to be straightened.
   static let straightenMinShiftSp = 1.0
+  /// A flat scan tilted past `straightenMaxDegrees` is straightened only when that finds at least this many more
+  /// staves, and this many times as many: its tilt broke the staff lines up (a book scanned a degree or two crooked).
+  /// Only staves whose line gap is within `tiltStaffGapTolerance` of the page's are counted: a crooked page's
+  /// lines smear across rows and turn up as false staves with gaps a third of the real one.
+  static let tiltLostStavesMin = 2, tiltLostStavesRatio = 1.5, tiltStaffGapTolerance = 0.2
   /// A photo of a book tilts and curls more than a scan: up to this many degrees is measured on such a page.
   static let curlMaxDegrees = 6.0
   /// The page's width is measured in this many strips side by side, each with its own tilt.
@@ -59,6 +64,8 @@ extension Copista {
   /// Past a degree the page is a phone photo of a book: its lines also bend along their length as the page curls
   /// toward the spine or the edge, which one tilt per band cannot undo. Such a page is measured again in strips
   /// across its width as well (`curled`), and each column is shifted by the slope summed from the middle out.
+  /// A flat scan past a degree (its tilt hardly changes across the page) is left as it is, unless the tilt loses the
+  /// staff finder staves: then it is straightened per band like any crooked scan.
   static func straightened(_ g: Gray) -> Gray { straightenedWithMap(g).page }
 
   /// How a straightened page sits on the page it came from. Straightening only moves pixels up or down their own
@@ -105,7 +112,8 @@ extension Copista {
     let lineDistance = staffLineDistance(g, threshold: thr)
     let drift = 0.8 * Double(W) * tan(steepest * .pi / 180) / lineDistance
     guard steepest >= straightenMinDegrees, drift >= straightenMinShiftSp else { return (g, .identity) }
-    if steepest > straightenMaxDegrees { return curled(g, threshold: thr) ?? (g, .identity) }
+    let flatTilted = steepest > straightenMaxDegrees
+    if flatTilted, let c = curled(g, threshold: thr) { return c }
     func angle(at y: Double) -> Double {
       if y <= centers[0] { return smooth[0] }
       if y >= centers[centers.count - 1] { return smooth[smooth.count - 1] }
@@ -132,7 +140,19 @@ extension Copista {
     }
     // the same shift as each row above
     let map = StraightenMap { x, y in (x - cx) * tan(angle(at: y.rounded()) * .pi / 180) }
-    return (Gray(width: W, height: H, pixels: out), map)
+    let page = Gray(width: W, height: H, pixels: out)
+    // A flat scan past a degree that only sits crooked reads as it is (resampling it costs detections: a whole-bar
+    // rest on a Real Book page). Unless its tilt breaks the staff lines up: then far more staves turn up straightened.
+    if flatTilted {
+      func staves(_ p: Gray) -> Int {
+        findStaves(p).staves.filter { abs($0.spacing - lineDistance) <= tiltStaffGapTolerance * lineDistance }.count
+      }
+      let before = staves(g), after = staves(page)
+      guard after >= before + tiltLostStavesMin && Double(after) >= tiltLostStavesRatio * Double(before) else {
+        return (g, .identity)
+      }
+    }
+    return (page, map)
   }
 
   /// A curled page straightened: the tilt measured per band and per strip across the width, each strip's tilts

@@ -433,6 +433,8 @@ enum ScoreValidityMusicXML {
   static func apply(_ data: Data) throws -> Data {
     let root = try XMLNode.parse(data)
     guard root.tag == "score-partwise" else { throw ScannerError.invalid("Expected partwise MusicXML") }
+    // parts must agree on each bar's meter before bar lengths are judged from it
+    let agreed = try agreeMeters(root)
     let parts = root.all("part").map { $0.all("measure") }
     var snapshots: [[Bar]] = []
     for measures in parts {
@@ -457,7 +459,7 @@ enum ScoreValidityMusicXML {
       }
       snapshots.append(bars)
     }
-    var changed = false
+    var changed = agreed
     for i in 0..<(snapshots.map(\.count).max() ?? 0) {
       let bars = snapshots.compactMap { i < $0.count ? $0[i] : nil }
       guard let first = bars.first else { continue }
