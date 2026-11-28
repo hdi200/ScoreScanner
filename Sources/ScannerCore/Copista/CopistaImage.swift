@@ -64,13 +64,99 @@ extension Copista {
   }
 
   /// np.percentile (linear) of floats.
-  static func percentile(_ values: [Float], _ q: Double) -> Double {
+  static func percentile(_ values: [Float], _ q: Double) -> Double { percentiles(values, [q])[0] }
+
+  /// np.percentile (linear) of floats at each of `qs`, from one look at the values. The order statistics are found
+  /// without sorting (`OrderStatistics`), so the results are exactly those of the sorted array.
+  static func percentiles(_ values: [Float], _ qs: [Double]) -> [Double] {
     precondition(!values.isEmpty)
-    let s = values.sorted()
-    let idx = q / 100 * Double(s.count - 1)
-    let lo = Int(idx.rounded(.down)), hi = min(lo + 1, s.count - 1)
-    let a = Double(s[lo]), b = Double(s[hi]), t = idx - Double(lo)
-    return t >= 0.5 ? b - (b - a) * (1 - t) : a + (b - a) * t
+    let n = values.count, kth = OrderStatistics(values)
+    return qs.map { q in
+      let idx = q / 100 * Double(n - 1)
+      let lo = Int(idx.rounded(.down)), hi = min(lo + 1, n - 1)
+      let a = Double(kth[lo]), b = Double(kth[hi]), t = idx - Double(lo)
+      return t >= 0.5 ? b - (b - a) * (1 - t) : a + (b - a) * t
+    }
+  }
+
+  /// The k-th smallest of a list of floats (0 the smallest), as `values.sorted()[k]` gives it. A page's levels are
+  /// counted rather than sorted: byte levels (whole numbers 0...255) in a 256-bin histogram, other floats by a radix
+  /// select on their bits (16 high bits, then the 16 low bits within the k-th value's bucket). Short lists, and lists
+  /// holding NaN (which sorting leaves unordered), are sorted as before.
+  struct OrderStatistics {
+    private enum Source {
+      case sorted([Float])
+      case bytes([Int])  // count per level 0...255
+      case bits(high: [Int], values: [Float])
+    }
+    private let source: Source
+    static let sortBelow = 4096
+
+    init(_ values: [Float]) {
+      guard values.count >= Self.sortBelow else { source = .sorted(values.sorted()); return }
+      var levels = [Int](repeating: 0, count: 256), bytes = true, nan = false
+      values.withUnsafeBufferPointer { v in
+        levels.withUnsafeMutableBufferPointer { h in
+          for x in v {
+            if x >= 0 && x <= 255, x == x.rounded(.towardZero) {
+              h[Int(x)] += 1
+            } else {
+              bytes = false
+              if x.isNaN { nan = true; break }
+            }
+          }
+        }
+      }
+      if bytes { source = .bytes(levels); return }
+      if nan { source = .sorted(values.sorted()); return }
+      var high = [Int](repeating: 0, count: 65536)
+      values.withUnsafeBufferPointer { v in
+        high.withUnsafeMutableBufferPointer { h in for x in v { h[Int(Self.key(x) >> 16)] += 1 } }
+      }
+      source = .bits(high: high, values: values)
+    }
+
+    /// A float's bits as an unsigned number in the floats' order (-0 and +0 alike, as sorting has them equal).
+    @inline(__always) static func key(_ x: Float) -> UInt32 {
+      if x == 0 { return 0x8000_0000 }
+      let b = x.bitPattern
+      return b & 0x8000_0000 != 0 ? ~b : b | 0x8000_0000
+    }
+
+    @inline(__always) static func value(_ key: UInt32) -> Float {
+      if key == 0x8000_0000 { return 0 }
+      return Float(bitPattern: key & 0x8000_0000 != 0 ? key & 0x7FFF_FFFF : ~key)
+    }
+
+    subscript(k: Int) -> Float {
+      switch source {
+      case .sorted(let s):
+        return s[k]
+      case .bytes(let h):
+        var seen = 0
+        for (level, c) in h.enumerated() {
+          seen += c
+          if seen > k { return Float(level) }
+        }
+        return 255
+      case .bits(let high, let values):
+        var seen = 0, top = 0
+        while seen + high[top] <= k { seen += high[top]; top += 1 }
+        var low = [Int](repeating: 0, count: 65536)
+        let bucket = UInt32(top)
+        values.withUnsafeBufferPointer { v in
+          low.withUnsafeMutableBufferPointer { h in
+            for x in v {
+              let key = Self.key(x)
+              if key >> 16 == bucket { h[Int(key & 0xFFFF)] += 1 }
+            }
+          }
+        }
+        var bottom = 0
+        while seen + low[bottom] <= k { seen += low[bottom]; bottom += 1 }
+        return Self.value(bucket << 16 | UInt32(bottom))
+      }
+    }
   }
 
   static func median(_ values: [Double]) -> Double {
@@ -329,7 +415,8 @@ extension Copista {
 
   /// gray < paper - 0.35 (paper - ink), over float levels.
   static func dark(_ v: [Float], width: Int, height: Int) -> Mask {
-    let paper = percentile(v, 50), ink = percentile(v, 1)
+    let tones = percentiles(v, [50, 1])
+    let paper = tones[0], ink = tones[1]
     let cut = paper - 0.35 * max(1.0, paper - ink)
     return Mask(width: width, height: height, bits: v.map { Double($0) < cut })
   }
