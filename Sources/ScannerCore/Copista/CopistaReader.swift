@@ -124,6 +124,8 @@ extension Copista {
     var slashBars: [Int: [Int: Int]] = [:]
     /// Layout staves whose opening clef is followed by bare paper (`Writer.bareKeyStaves`); empty when unknown.
     var bareKeyStaves: Set<Int> = []
+    /// A page of castanet staves drawn out from two lines to five (`TwoLine`): every staff is written as castanets.
+    var castanets = false
     init(layout: Layout, tok: [Int: Tok], classes: [String]) { self.layout = layout; self.tok = tok; self.classes = classes }
   }
 

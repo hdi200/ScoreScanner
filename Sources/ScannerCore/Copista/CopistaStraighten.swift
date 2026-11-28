@@ -144,8 +144,10 @@ extension Copista {
     // A flat scan past a degree that only sits crooked reads as it is (resampling it costs detections: a whole-bar
     // rest on a Real Book page). Unless its tilt breaks the staff lines up: then far more staves turn up straightened.
     if flatTilted {
+      // castanet staves of two lines (`TwoLine`) count as staves
       func staves(_ p: Gray) -> Int {
         findStaves(p).staves.filter { abs($0.spacing - lineDistance) <= tiltStaffGapTolerance * lineDistance }.count
+          + TwoLine.pairs(p).count
       }
       let before = staves(g), after = staves(page)
       guard after >= before + tiltLostStavesMin && Double(after) >= tiltLostStavesRatio * Double(before) else {

@@ -61,7 +61,7 @@ public enum Scanner {
     progress("Preparing the original image")
     let (page, straightening) = Copista.straightenedWithMap(try Copista.decodeGray(image))
     let read = try engine.read(page, title: title, carriedMeter: carriedMeter, progress: progress)
-    guard read.xml.contains("<pitch>") else { throw ScannerError.invalid("No readable music was found") }
+    guard read.xml.contains("<pitch>") || read.reading.castanets && read.xml.contains("<unpitched>") else { throw ScannerError.invalid("No readable music was found") }
     progress("Finding chord symbols")
     let chordWords = Copista.Writer.sortedFromNotation(Copista.Writer.withoutTupletNumbers(ChordFinder.find(
       gray: page.pixels, width: page.width, height: page.height, layout: ChordFinder.layout(read.reading)),

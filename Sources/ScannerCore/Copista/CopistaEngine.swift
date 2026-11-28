@@ -127,7 +127,19 @@ extension Copista {
 
     func read(_ page: Gray, title: String = "", carriedMeter: String? = nil, progress: (String) -> Void = { _ in }) throws -> Page {
       progress("Finding staff lines")
-      let ink = findStaves(page).spacing
+      var page = page
+      let lines = inkLines(page)
+      var ink = staves(lines).spacing
+      // no five-line staff, but castanet staves of two lines: drawn out to five and read as castanets
+      var castanets = false
+      if ink == 0 {
+        let pairs = TwoLine.pairs(page)
+        if !pairs.isEmpty {
+          page = TwoLine.drawn(page, pairs)
+          ink = findStaves(page).spacing
+          castanets = true
+        }
+      }
       try Task.checkCancellation()
       progress("Finding notation on the page")
       let (dets, imgsz) = try detector.detections(page, inkSpacing: ink)
@@ -148,6 +160,7 @@ extension Copista {
         rd = Reading(layout: layout, tok: try evidence.read(windowed(layout)), classes: meta.classes)
         rd.revised = cuts
       }
+      rd.castanets = castanets
       rd.slashBars = Slashes.bars(page, rd)
       rd.bareKeyStaves = Writer.bareKeyStaves(rd, mask: mask)
       progress("Writing the score")

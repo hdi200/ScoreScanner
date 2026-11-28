@@ -622,6 +622,7 @@ extension Copista {
           if seen { state.clef = seenClef(rd, staff, bar, c) }
         }
       }
+      if rd.castanets { state.clef = "perc"; state.key = 0 }
       return state
     }
 
@@ -709,7 +710,7 @@ extension Copista {
       let L = rd.layout
       let st = L.staves[staff], sp = st.sp
       let syms = Front.stableSorted(L.syms.filter { $0.staff == staff && $0.bar == bar && isReal(rd, $0.i) && $0.fam != "measure" }) { $0.cx < $1.cx }
-      let clefSyms = syms.filter { family(cls(rd, $0.i)) == "clef" }
+      let clefSyms = rd.castanets ? [] : syms.filter { family(cls(rd, $0.i)) == "clef" }
       let clefChanges = clefSyms.map { ($0.cx, seenClef(rd, $0)) }.sorted { a, b in a.0 != b.0 ? a.0 < b.0 : a.1 < b.1 }
       let notesX = syms.filter { ["note", "rest"].contains(family(cls(rd, $0.i))) }.map(\.cx)
       let firstX = notesX.min() ?? .infinity
@@ -731,7 +732,12 @@ extension Copista {
         if f == "note" {
           var cur = clef
           for (x, cc) in midClefs where x < s.cx { cur = cc }
-          let (step, octv) = pitch(cur, r.pos)
+          var (step, octv) = pitch(cur, r.pos)
+          if rd.castanets {
+            // the right hand on the top line, the left on the bottom one, where MuseScore draws a two-line staff
+            let top = r.pos != 0 ? r.pos > 0 : s.attrs["stem_dir"] == "up"
+            (step, octv) = top ? ("F", 5) : ("D", 5)
+          }
           let e = Event(x: s.cx, kind: "note")
           e.typ = Vocab.typeOf(c); e.dots = r.dots; e.voice = r.voice; e.chord = (r.chord ?? 0) > 0.5
           e.grace = r.grace; e.tup = r.tup; e.step = step; e.octave = octv
@@ -1745,7 +1751,16 @@ extension Copista {
         for (g, (a, _, sym)) in groups.enumerated() where a == n {
           plist.sub("part-group", nil, [("type", "start"), ("number", g + 1)]).sub("group-symbol", sym)
         }
-        plist.sub("score-part", nil, [("id", "P\(n + 1)")]).sub("part-name", "Part \(n + 1)", [("print-object", "no")])
+        let sp = plist.sub("score-part", nil, [("id", "P\(n + 1)")])
+        if rd.castanets {
+          sp.sub("part-name", "Castanets")
+          let si = sp.sub("score-instrument", nil, [("id", "P\(n + 1)-I1")])
+          si.sub("instrument-name", "Castanets"); si.sub("instrument-sound", "wood.castanets")
+          let midi = sp.sub("midi-instrument", nil, [("id", "P\(n + 1)-I1")])
+          midi.sub("midi-channel", 10); midi.sub("midi-unpitched", 86)
+        } else {
+          sp.sub("part-name", "Part \(n + 1)", [("print-object", "no")])
+        }
         for (g, (_, b, _)) in groups.enumerated() where b == n {
           plist.sub("part-group", nil, [("type", "stop"), ("number", g + 1)])
         }
@@ -1918,6 +1933,11 @@ extension Copista {
               ce.sub("sign", sign)
               if let line { ce.sub("line", line) }
               if octc != 0 { ce.sub("clef-octave-change", octc) }
+            }
+            if mi == 0 && rd.castanets {
+              for i in clefs.indices {
+                (multi ? a.sub("staff-details", nil, [("number", i + 1)]) : a.sub("staff-details")).sub("staff-lines", 2)
+              }
             }
           }
           lastKey = key; lastTime = time; lastClefs = clefs

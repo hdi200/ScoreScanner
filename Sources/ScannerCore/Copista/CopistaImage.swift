@@ -293,6 +293,17 @@ extension Copista {
 
   static func findStaves(_ g: Gray, minRunFrac: Double = 0.05, relCover: Double = 0.7, floorCover: Double = 0.05,
                          closePx: Int = 2, paperTol: Double = 0) -> StaffMap {
+    staves(inkLines(g, minRunFrac: minRunFrac, relCover: relCover, floorCover: floorCover, closePx: closePx,
+                    paperTol: paperTol))
+  }
+
+  /// The staves grouped from `inkLines`.
+  static func staves(_ lines: [Line]) -> StaffMap { StaffMap(staves: groupStaves(lines)) }
+
+  /// The page's horizontal lines, top to bottom: rows that long runs of ink cover, split lines joined.
+  /// `join`: lines nearer than a share of the typical gap between lines taken as one split line.
+  static func inkLines(_ g: Gray, minRunFrac: Double = 0.05, relCover: Double = 0.7, floorCover: Double = 0.05,
+                       closePx: Int = 2, paperTol: Double = 0, join: Bool = true) -> [Line] {
     let (hist, n) = histogram(g)
     var thr = otsu(hist)
     if paperTol != 0 {
@@ -349,8 +360,7 @@ extension Copista {
         lines.append(Line(y: wy / ws, x0: x0, x1: x1, thickness: y - s, score: sc))
       } else { y += 1 }
     }
-    lines = joinSplitLines(lines)
-    return StaffMap(staves: groupStaves(lines))
+    return join ? joinSplitLines(lines) : lines
   }
 
   private static func joinSplitLines(_ lines: [Line], frac: Double = 0.3) -> [Line] {
