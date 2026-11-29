@@ -69,8 +69,7 @@ public enum ScoreMetadataMusicXML {
     partNames: [String] = [], partAbbreviations: [String] = [], staffText: [ScoreTextDirection],
     into result: DocumentScanResult
   ) throws -> DocumentScanResult {
-    let mapped = try mappedDirections(
-      staffText.filter { !repeatsHeaderTempo($0, tempo) }, score: result.xml)
+    let mapped = try mappedDirections(onePerSystem(staffText.filter { !repeatsHeaderTempo($0, tempo) }), score: result.xml)
     func write(_ data: Data) throws -> Data {
       try inserting(
         title: title, composer: composer, arranger: arranger, tempo: tempo, partNames: partNames,
@@ -82,6 +81,27 @@ public enum ScoreMetadataMusicXML {
       repairedMeasures: result.repairedMeasures, pageCount: result.pageCount)
     written.bars = result.bars
     return written
+  }
+
+  /// A metronome mark read twice over one part's system (the whole "Sl. slower ♩ = 131" and a bare "= 131" beside
+  /// it) is one mark: the fullest reading is kept. (Systems are counted part by part, so marks over different
+  /// parts are left to `insertDirections`, which writes one a bar.)
+  private static func onePerSystem(_ directions: [ScoreTextDirection]) -> [ScoreTextDirection] {
+    func key(_ d: ScoreTextDirection) -> String? {
+      guard d.category == "tempo", let bpm = resolvedBPM(ScoreHeaderTempo(text: d.text, beatUnit: "", bpm: 0))
+      else { return nil }
+      return "\(d.voice) \(d.system) \(bpm)"
+    }
+    var fullest: [String: String] = [:]
+    for d in directions {
+      guard let k = key(d) else { continue }
+      if d.text.count > (fullest[k]?.count ?? -1) { fullest[k] = d.text }
+    }
+    var kept = Set<String>()
+    return directions.filter { d in
+      guard let k = key(d) else { return true }
+      return d.text == fullest[k] && kept.insert(k).inserted
+    }
   }
 
   private static func mappedDirections(
@@ -369,12 +389,17 @@ public enum ScoreMetadataMusicXML {
     let bpm = resolvedBPM(tempo)
     let words = tempoWords(tempo)
     guard bpm != nil || words != nil else { return }
+    measure.children.insert(
+      tempoDirection(words: words, bpm: bpm, unit: beatUnit(tempo)), at: directionIndex(in: measure))
+  }
+
+  /// A tempo mark: its words, the metronome mark and the speed it plays at.
+  private static func tempoDirection(words: String?, bpm: Int?, unit: BeatUnit) -> XMLNode {
     var children: [XMLNode] = []
     if let words {
       children.append(XMLNode("direction-type", children: [XMLNode("words", text: words)]))
     }
     if let bpm {
-      let unit = beatUnit(tempo)
       var metronome = [XMLNode("beat-unit", text: unit.type)]
       if unit.dotted { metronome.append(XMLNode("beat-unit-dot")) }
       metronome.append(XMLNode("per-minute", text: String(bpm)))
@@ -386,9 +411,20 @@ public enum ScoreMetadataMusicXML {
     } else {
       children.append(XMLNode("staff", text: "1"))
     }
-    measure.children.insert(
-      XMLNode("direction", attributes: ["placement": "above"], children: children),
-      at: directionIndex(in: measure))
+    return XMLNode("direction", attributes: ["placement": "above"], children: children)
+  }
+
+  /// The beat of a meter, for a metronome mark printed with no note: a dotted quarter in 6/8, 9/8 and 12/8, a
+  /// half in x/2, an eighth in other x/8, otherwise a quarter.
+  private static func meterBeat(beats: Int, type: Int) -> BeatUnit {
+    switch type {
+    case 8 where beats >= 6 && beats % 3 == 0: return BeatUnit(type: "quarter", dotted: true)
+    case 16 where beats >= 6 && beats % 3 == 0: return BeatUnit(type: "eighth", dotted: true)
+    case 2: return BeatUnit(type: "half", dotted: false)
+    case 8: return BeatUnit(type: "eighth", dotted: false)
+    case 1: return BeatUnit(type: "whole", dotted: false)
+    default: return BeatUnit(type: "quarter", dotted: false)
+    }
   }
 
   private static func resolvedBPM(_ tempo: ScoreHeaderTempo) -> Int? {
@@ -481,9 +517,18 @@ public enum ScoreMetadataMusicXML {
 
   private static func insertDirections(_ values: [MappedDirection], into root: XMLNode) {
     let grouped = Dictionary(grouping: values) { MeasureKey(part: $0.part, number: $0.measure) }
+    // a metronome mark sets the whole score's tempo: written once a bar, in the first part that prints it (an
+    // orchestral score repeats it over the strings)
+    var tempoBars = Set<String>()
     for part in root.all("part") {
       guard let partID = part.attributes["id"] else { continue }
+      var meter = (beats: 4, type: 4)
       for measure in part.all("measure") {
+        if let time = measure.all("attributes").compactMap({ $0.first("time") }).last,
+          let beats = Int(time.first("beats")?.text ?? ""), let type = Int(time.first("beat-type")?.text ?? "")
+        {
+          meter = (beats, type)
+        }
         guard let number = measure.attributes["number"],
           let values = grouped[MeasureKey(part: partID, number: number)]
         else { continue }
@@ -491,6 +536,16 @@ public enum ScoreMetadataMusicXML {
         let nodes = values.compactMap { value -> XMLNode? in
           let key = value.category + "\u{0}" + value.text
           guard seen.insert(key).inserted else { return nil }
+          if value.category == "tempo",
+            let bpm = resolvedBPM(ScoreHeaderTempo(text: value.text, beatUnit: "", bpm: 0)), (30...320).contains(bpm)
+          {
+            guard tempoBars.insert(number).inserted else { return nil }
+            // the words around the mark, without its note ("Slower ♩ = 66" -> "Slower")
+            let words = tempoWords(ScoreHeaderTempo(text: LocalTextReader.tempoWording(value.text), beatUnit: "", bpm: bpm))
+            return tempoDirection(
+              words: words, bpm: bpm,
+              unit: printedBeatUnit(value.text) ?? meterBeat(beats: meter.beats, type: meter.type))
+          }
           let content = value.category == "rehearsal"
             ? XMLNode("rehearsal", text: value.text)
             : XMLNode("words", text: value.text)

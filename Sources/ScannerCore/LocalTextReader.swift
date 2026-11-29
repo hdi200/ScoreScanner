@@ -58,6 +58,7 @@ enum LocalTextReader {
     var readings: [AppleStaffTextReading] = []
     var headerLines: [Phrase] = []
     var headerUsed: [Box] = []
+    var headerMarks: [Phrase] = []
     var partLabel: String?
     let chordBoxes = firstChords.map { Box(x0: $0.x0, y0: $0.y0, x1: $0.x1, y1: $0.y1) }
     if header && first.miny > sp {
@@ -75,6 +76,7 @@ enum LocalTextReader {
       let found = headerMetadata(headerLines, pageWidth: page.width, sp: sp)
       metadata = found.metadata
       headerUsed = found.used
+      headerMarks = found.marks
       // a part printed on its own names its instrument at the top left ("Bass", "Piano"): the part's name, and
       // not staff text
       if let label = (headerLines + partChords).sorted(by: { ($0.box.y0, $0.box.x0) < ($1.box.y0, $1.box.x0) })
@@ -138,6 +140,16 @@ enum LocalTextReader {
         system: g.system ?? scan.staffs[target.staff].system, bar: bar, barCount: barCount, text: text,
         category: category))
     }
+    /// A metronome mark past the piece's start, with the note printed before "=" (or named in words) as a music
+    /// symbol; with neither, the writer counts the bar's beat.
+    /// A bare "= 132" whose note the ink does not show is no mark to go by (a hairpin and a fingering can read so):
+    /// it stays as read.
+    func tempoChange(_ mark: Phrase, bpm: Int) -> String {
+      let unit = printedNoteValue(page: page, box: mark.box, sp: sp, text: mark.text) ?? namedNoteValue(mark.text)
+      let words = tempoWording(mark.text)
+      if unit == nil && words.isEmpty { return mark.text }
+      return metronomeText(words: words, unit: unit, bpm: bpm)
+    }
     var headerTempo: (text: String, bpm: Int, box: Box)?
     var read = try wordPhrases(candidates).map { try readPhrase($0, page: page, model: model) }
     // an instruction that breaks after "D.S. al" goes on in the line below it
@@ -151,6 +163,28 @@ enum LocalTextReader {
       }) {
         read[i].text += " " + read[j].text
         read[j].text = ""
+      }
+    }
+    // A tempo change at the end of a line runs on past the staff, where the finder has no words: "Agitato" read
+    // without its "(♩ = 85)". Ink going on to the right of a phrase on its own line is read with it, and kept when
+    // the whole reads as a metronome mark.
+    for i in read.indices where !read[i].text.isEmpty && metronome(read[i].text) == nil
+      && !read[i].words.contains(where: { $0.kind == .rehearsal || $0.kind == .lineAbove })
+    {
+      let box = read[i].box, pad = box.h / 3
+      let reach = min(page.width, box.x1 + 8 * box.h)
+      guard reach - box.x1 > box.h / 2 else { continue }
+      let line = phrases(page: page, rows: (box.y0 - pad)..<(box.y1 + pad), cols: box.x0..<reach, sp: sp)
+        .filter { $0.x0 <= box.x1 && $0.x1 > box.x1 + box.h / 2 && overlaps($0, box) }
+      guard let longer = line.max(by: { $0.x1 < $1.x1 }) else { continue }
+      var whole = read[i]
+      whole.box = Box(x0: min(box.x0, longer.x0), y0: min(box.y0, longer.y0), x1: longer.x1, y1: max(box.y1, longer.y1))
+      whole = try readPhrase(whole, page: page, model: model)
+      // a mark to go by: words, or a note the ink shows (a hairpin and a fingering run on read "=13230")
+      if metronome(whole.text) != nil, !tempoWording(whole.text).isEmpty
+        || printedNoteValue(page: page, box: whole.box, sp: sp, text: whole.text) != nil
+      {
+        read[i] = whole
       }
     }
     for read in read where !read.text.isEmpty {
@@ -172,7 +206,7 @@ enum LocalTextReader {
         if header && onFirst && headerTempo == nil && (metadata?.bpm ?? 0) == 0 {
           headerTempo = (read.text, bpm, read.box)
         } else {
-          place(read, category: "tempo", text: read.text)
+          place(read, category: "tempo", text: tempoChange(read, bpm: bpm))
         }
         continue
       }
@@ -191,6 +225,19 @@ enum LocalTextReader {
       // within 6 staff spaces of the staff; on 18 pages no instruction stood higher and 8 of 10 credits did.
       if header && Double(read.box.y1) < first.miny - 7 * sp && !sectionWords(text) { continue }
       place(read, category: sectionWords(text) ? "section" : "instruction", text: text)
+    }
+    // Tempo changes printed over the first line, read with the header: in the bar they stand over.
+    if !headerMarks.isEmpty {
+      let barCount = first.barlines.count + 1
+      let edges = [first.minx] + first.barlines.map(\.x) + [first.maxx]
+      for mark in headerMarks {
+        guard let bpm = metronome(mark.text) else { continue }
+        let bar = max(0, min(barCount - 1, edges.lastIndex { $0 <= Double(mark.box.x0) } ?? 0))
+        readings.append(AppleStaffTextReading(
+          id: UUID(), page: number, staff: firstIndex, voice: first.voice ?? scan.staffs[firstIndex].voice,
+          system: first.system ?? scan.staffs[firstIndex].system, bar: bar, barCount: barCount,
+          text: tempoChange(mark, bpm: bpm), category: "tempo"))
+      }
     }
     // Letters the chord pass found opening a line on a chord's beat: rehearsal letters whose box was missed.
     for w in words where lineStart[LocalChordReader.wordKey(w.x0, w.y0, w.x1, w.y1)] != nil {
@@ -722,13 +769,16 @@ enum LocalTextReader {
   /// "arr" the arranger; a metronome mark or tempo wording set left the tempo. Page numbers and copyright lines
   /// are left out.
   /// `sp`: a title is at least 1.6 staff spaces tall.
+  /// `marks`: metronome marks over the first line other than the piece's tempo (the leftmost): tempo changes later
+  /// in the line, for placing in their bars.
   static func headerMetadata(_ lines: [Phrase], pageWidth: Int, sp: Double = 0)
-    -> (metadata: AppleScoreMetadata?, used: [Box])
+    -> (metadata: AppleScoreMetadata?, used: [Box], marks: [Phrase])
   {
     var title: [Phrase] = []
     var composer = "", arranger = "", tempoText = "", copyright = ""
     var bpm = 0
     var used: [Box] = []
+    var tempoLine: Phrase?, marks: [Phrase] = []
     let width = Double(pageWidth)
     let readable = lines.filter { $0.score >= 0.5 && $0.text.contains(where: \.isLetter) || metronome($0.text) != nil }
       .sorted { ($0.box.y0, $0.box.x0) < ($1.box.y0, $1.box.x0) }
@@ -750,6 +800,7 @@ enum LocalTextReader {
       {
         bpm = value
         tempoText = ""   // the number alone: what else was read there is the drawn-over mark
+        tempoLine = line
         used.append(line.box)
         continue
       }
@@ -780,6 +831,14 @@ enum LocalTextReader {
       if lower.contains("©") || lower.contains("copyright") {
         copyright = text
       } else if let value = metronome(text) {
+        // a second mark over the first line: the leftmost is the piece's tempo, the other a change later on
+        if let kept = tempoLine, kept.box.x0 <= line.box.x0 {
+          marks.append(line)
+          used.append(line.box)
+          continue
+        }
+        if let kept = tempoLine { marks.append(kept) }
+        tempoLine = line
         bpm = value
         tempoText = text   // the words around the mark are kept below, in tempoWording
       } else if lower.hasPrefix("arr") {
@@ -828,18 +887,34 @@ enum LocalTextReader {
       title: titleText, subtitle: "", composer: composer, arranger: arranger, partName: "",
       tempoText: tempoWording(tempoText),
       beatUnit: "", bpm: bpm, copyright: copyright)
-    return (meta.isEmpty ? nil : meta, used)
+    return (meta.isEmpty ? nil : meta, used, marks)
   }
 
   /// Tempo wording without a rehearsal letter read into its start ("A Bright = 120", "AMedium Swing = 100").
   static func tempoWording(_ text: String) -> String {
     var text = text
     // the metronome mark goes as a number of its own: keep the words before it, without the note the reader
-    // made a letter of ("Bright = 120" -> "Bright", "Medium Swing J = 100" -> "Medium Swing", "J. = 60" -> "")
+    // made a letter of ("Bright = 120" -> "Bright", "Medium Swing J = 100" -> "Medium Swing", "J. = 60" -> ""), and
+    // any after it ("J = 105 (Original Tempo)")
     if let eq = text.firstIndex(of: "=") {
       var before = text[..<eq].split(separator: " ").map(String.init)
-      if let last = before.last, last.filter({ $0 != "." }).count <= 1 { before.removeLast() }
+      // a bracket read onto the word before it opens the mark ("maestoso(J", a boxed letter "D(d")
+      if let last = before.last, let open = last.firstIndex(where: { $0 == "(" || $0 == "[" }), open != last.startIndex {
+        before[before.count - 1] = String(last[..<open])
+        before.append(String(last[open...]))
+      }
+      if let last = before.last, noteLetters(last).count <= 1 { before.removeLast() }
+      // the bracket the mark opens with ("Freely (d = 51)")
+      if let last = before.last, last.hasSuffix("(") || last.hasSuffix("[") {
+        before[before.count - 1] = String(last.dropLast())
+        if before[before.count - 1].isEmpty { before.removeLast() }
+      }
+      var after = ""
+      if let number = text.range(of: #"=\s*(c(a)?\.?\s*)?\d{2,3}"#, options: .regularExpression) {
+        after = String(text[number.upperBound...]).trimmingCharacters(in: CharacterSet(charactersIn: " ()[]"))
+      }
       text = before.joined(separator: " ")
+      if after.filter(\.isLetter).count >= 2 { text += (text.isEmpty ? "" : " ") + after }
     }
     var tokens = text.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
     guard let first = tokens.first else { return text }
@@ -897,6 +972,25 @@ enum LocalTextReader {
     return Int(text[open.upperBound..<close.lowerBound].trimmingCharacters(in: .whitespaces))
   }
 
+  /// What the reader made of the note before a metronome mark's "=", without its dot and the bracket the mark
+  /// opens with: one letter ("d", "J") when a note is printed there, more when it is a word.
+  static func noteLetters(_ token: String) -> String {
+    token.filter { !".([".contains($0) }
+  }
+
+  /// A metronome mark written so the MusicXML writer reads its note: the words, then the note as a music symbol
+  /// ("Slower ♩ = 112", "♩. = 60"); with no note known, "= 112" (the writer then counts the bar's beat).
+  static func metronomeText(words: String, unit: String?, bpm: Int) -> String {
+    let glyphs = ["whole": "\u{1D15D}", "half": "\u{1D15E}", "quarter": "♩", "eighth": "♪", "16th": "\u{1D161}"]
+    var note = ""
+    if let unit {
+      let dotted = unit.hasPrefix("dotted-")
+      if let glyph = glyphs[dotted ? String(unit.dropFirst(7)) : unit] { note = glyph + (dotted ? ". " : " ") }
+    }
+    let mark = note + "= \(bpm)"
+    return words.isEmpty ? mark : words + " " + mark
+  }
+
   /// A note value named in words ("dotted quarter = 60", "half note = 80").
   static func namedNoteValue(_ text: String) -> String? {
     let lower = text.lowercased()
@@ -909,12 +1003,14 @@ enum LocalTextReader {
   /// The note printed before "=" in a metronome mark, from its ink: a hollow head is a half note, a filled one a
   /// quarter (an eighth with a flag), a small dot after it makes it dotted. Nil when no note and "=" are found.
   static func printedNoteValue(page: LocalChordReader.Image, box: Box, sp: Double, text: String? = nil) -> String? {
-    // the reader makes a printed note one character ("J", "d", "J."); a word before "=", or no "=" read at all,
-    // means none is printed to go by
+    // the reader makes a printed note one character ("J", "d", "J."); no "=" read at all means none is printed to go
+    // by. A word read just before "=" may be one whose note the reader dropped ("Faster  = 187"): the ink then has
+    // to show a note, taller than the number's digits, as a letter is not.
+    var wordBefore = false
     if let text {
       guard let eq = text.firstIndex(of: "=") else { return nil }
       let before = text[..<eq].split(whereSeparator: \.isWhitespace).last.map(String.init) ?? ""
-      if before.filter({ $0 != "." }).count > 1 { return nil }
+      wordBefore = noteLetters(before).count > 1
     }
     let pad = Int(0.3 * Double(box.h))
     let x0 = max(0, box.x0 - pad), y0 = max(0, box.y0 - pad)
@@ -925,10 +1021,12 @@ enum LocalTextReader {
     for y in 0..<h { for x in 0..<w where page.pixels[(y0 + y) * page.width + x0 + x] < 160 { mask[y * w + x] = true } }
     let pieces = ChordFinder.label8(mask, width: w, height: h).filter { $0.0.area >= 4 }
     let comps = pieces.map(\.0)
-    // "=": two flat strokes, one above the other
+    // "=": two flat strokes of a length, one above the other, no longer than the letters are tall (a staff line or
+    // a beam the crop reaches is no stroke of it)
     var equals: Int?
-    for a in comps where a.w >= 2 * a.h {
-      for b in comps where b.y0 > a.y1 && b.w >= 2 * b.h
+    let stroke = { (c: ChordFinder.Component) in c.w >= 2 * c.h && c.w <= box.h }
+    for a in comps where stroke(a) {
+      for b in comps where b.y0 > a.y1 && stroke(b) && 4 * abs(a.w - b.w) <= max(a.w, b.w)
         && Double(min(a.x1, b.x1) - max(a.x0, b.x0)) >= 0.6 * Double(min(a.w, b.w))
         && Double(b.y0 - a.y1) <= 2.5 * Double(max(a.h, b.h)) + 2
       {
@@ -936,29 +1034,51 @@ enum LocalTextReader {
       }
     }
     guard let eq = equals else { return nil }
-    // the note: the tallest piece just left of "="
+    // the note: the piece just left of "=" with a head wider than the stem over it (a bracket before the note is
+    // one stroke all the way down); or, when no word stands before "=", a filled head alone, its stem too faint to
+    // be kept (a grey scan): a quarter
+    func headed(_ p: (ChordFinder.Component, [Bool])) -> Bool {
+      let c = p.0
+      guard c.h >= 6 else { return false }
+      let rows = (0..<c.h).map { y in (0..<c.w).filter { p.1[y * c.w + $0] }.count }
+      let head = rows[(c.h * 3 / 5)...].max() ?? 0
+      let stem = rows[(c.h / 4)..<(c.h * 13 / 20)].min() ?? 0
+      return head >= 2 * max(1, stem)
+    }
     let left = pieces.filter { $0.0.x1 <= eq }
-    guard let note = left.filter({ Double($0.0.h) >= 0.5 * Double(box.h) }).max(by: { $0.0.x1 < $1.0.x1 }) else {
+    let nearest = left.filter { Double($0.0.h) >= 0.5 * Double(box.h) }.max(by: { $0.0.x1 < $1.0.x1 })
+    var value: String
+    let n: ChordFinder.Component
+    if let note = nearest, headed(note) {
+      n = note.0
+      if wordBefore {
+        let digits = pieces.map(\.0).filter { $0.x0 >= eq && Double($0.h) >= 0.5 * Double(box.h) }.map { Double($0.h) }
+        guard !digits.isEmpty, Double(n.h) >= 1.25 * median(digits) else { return nil }
+      }
+      let hollow = ChordFinder.holes(note.1, w: n.w, h: n.h) >= 1
+      if hollow {
+        value = "half"
+      } else {
+        value = Double(n.w) >= 0.62 * Double(n.h) ? "eighth" : "quarter"
+      }
+    } else if !wordBefore, let head = left.filter({ p in
+      let c = p.0
+      return Double(c.h) >= 0.2 * Double(box.h) && Double(c.h) <= 0.55 * Double(box.h)
+        && Double(c.w) >= 0.9 * Double(c.h) && Double(c.w) <= 2.2 * Double(c.h) && eq - c.x1 <= box.h
+        && c.x0 >= (nearest?.0.x1 ?? 0)
+    }).max(by: { $0.0.x1 < $1.0.x1 }), ChordFinder.holes(head.1, w: head.0.w, h: head.0.h) == 0 {
+      n = head.0
+      value = "quarter"
+    } else {
       return nil
     }
-    let n = note.0
-    let hollow = ChordFinder.holes(note.1, w: n.w, h: n.h) >= 1
-    let stem = Double(n.h) >= 1.6 * Double(n.w) || Double(n.h) >= 2.2 * sp
-    var value: String
-    if !stem {
-      guard hollow else { return nil }
-      value = "whole"
-    } else if hollow {
-      value = "half"
-    } else {
-      value = Double(n.w) >= 0.62 * Double(n.h) ? "eighth" : "quarter"
-    }
-    // a dot: a small round piece after the note, in its lower half
+    // a dot: a small round piece after the note, in its lower half (a note's height when only its head was kept)
+    let tall = max(n.h, box.h * 3 / 4), top = n.y1 - tall
     let dotted = left.contains { p in
       let c = p.0
-      return c.x0 >= n.x1 - 1 && c.x1 <= eq && Double(c.h) <= 0.3 * Double(n.h) && Double(c.w) <= 0.3 * Double(n.h)
+      return c.x0 >= n.x1 - 1 && c.x1 <= eq && Double(c.h) <= 0.3 * Double(tall) && Double(c.w) <= 0.3 * Double(tall)
         && c.w > 0 && c.h > 0 && Double(c.w) / Double(c.h) < 2 && Double(c.h) / Double(c.w) < 2
-        && Double(c.y0 + c.y1) / 2 > Double(n.y0) + 0.5 * Double(n.h)
+        && Double(c.y0 + c.y1) / 2 > Double(top) + 0.5 * Double(tall)
     }
     if dotted { value = "dotted-" + value }
     return value

@@ -74,3 +74,23 @@ lyrics.
 half-diminished and altered dominants; the key lists each chord's added and altered degrees, which
 `score_sevenths.py` checks. Nov 16 2026: what is read is written right; the reader misreads madd9 as ma9, drops the
 9 of a stacked 6/9, reads aug as aug7, and loses a 13 or add9's number in a third to two thirds of bars.
+
+# Tempo marks
+
+`gen_tempo.py` prints one-part pages (an instrument or piano) with a metronome mark at bar 1 and one to three tempo
+changes later on ("Slower (♩ = 112)", "♩. = 60", a mark with no words), the note a quarter, half, eighth or a
+dotted one, mostly the meter's beat; plus a rough copy of each page. `score_tempo.py` checks each mark in its bar
+(or one either side): a `<metronome>` with the right number and note, words only, or missing; and whether the bar's
+`<sound tempo>` plays it at the right speed.
+
+```sh
+python3.12 tools/eval/gen_tempo.py tools/chordfind/data/tempo 40 11
+# scan each NAME-1.png (and rough/NAME-1.png) with ScannerCheck --read-image into clean/ (rough/), e.g. with
+# tools/writercheck/regression-kit/run.sh and a list of --read-image|PNG|clean/NAME.musicxml lines
+python3.12 tools/eval/score_tempo.py tools/chordfind/data/tempo/truth.json SCANS/clean -v
+```
+
+Nov 28 2026 (40 pages, 40 header marks, 65 later ones; clean / rough): 0.1.29 wrote 27 / 29 header marks right and
+no later mark at all (46 left as words such as "Slower (J = 111)", 19 lost). After the tempo-mark changes: header
+40 / 40, later 64 / 63, every one playing at the right speed. The note detector sees no tempo note (it reads only
+what stands on a staff), so the note is read from the ink before "=".

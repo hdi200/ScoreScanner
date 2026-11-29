@@ -65,6 +65,18 @@ struct LocalTextReaderTests {
     #expect(LocalTextReader.tempoWording("A Bright = 120") == "Bright")
     #expect(LocalTextReader.tempoWording("AMedium Swing") == "Medium Swing")
     #expect(LocalTextReader.tempoWording("J. = 60") == "")
+    // the bracket a mark opens with goes with its note
+    #expect(LocalTextReader.tempoWording("Freely (d = 51)") == "Freely")
+    #expect(LocalTextReader.tempoWording("Poco agitato ( = 132)") == "Poco agitato")
+    #expect(LocalTextReader.tempoWording("Agitato (.. = 152)") == "Agitato")
+    #expect(LocalTextReader.tempoWording("Molto rubato, e maestoso(J = 124)") == "Molto rubato, e maestoso")
+    // a boxed rehearsal letter read onto the mark is no tempo word; words after the number stay
+    #expect(LocalTextReader.tempoWording("D(d=124)") == "")
+    #expect(LocalTextReader.tempoWording("J = 105 (Original Tempo)") == "Original Tempo")
+    // a later mark is written with its note as a music symbol, for the MusicXML writer to read
+    #expect(LocalTextReader.metronomeText(words: "Slower", unit: "dotted-quarter", bpm: 60) == "Slower ♩. = 60")
+    #expect(LocalTextReader.metronomeText(words: "", unit: "half", bpm: 66) == "\u{1D15E} = 66")
+    #expect(LocalTextReader.metronomeText(words: "Faster", unit: nil, bpm: 140) == "Faster = 140")
     #expect(LocalTextReader.isTempoWords("Med. Up Swing"))
     #expect(!LocalTextReader.isTempoWords("Vamp till cue"))
   }
@@ -108,5 +120,17 @@ struct LocalTextReaderTests {
     // a page that continues a chart: small text over the first line is no title
     let none = LocalTextReader.headerMetadata([line("(dr.) break", (954, 75, 1218, 104))], pageWidth: 1275, sp: 11.5)
     #expect(none.metadata?.title ?? "" == "")
+  }
+
+  @Test func theLeftmostMarkOverTheFirstLineIsThePiecesTempo() {
+    // a tempo change later in the first line set a little higher than the opening mark (read first)
+    let found = LocalTextReader.headerMetadata([
+      line("Tempo Study", (852, 177, 1698, 264)),
+      line("Maestoso J = 83", (1868, 425, 2255, 477)),
+      line("Poco agitato (J = 104)", (482, 457, 975, 504)),
+    ], pageWidth: 2550, sp: 25)
+    #expect(found.metadata?.bpm == 104)
+    #expect(found.metadata?.tempoText == "Poco agitato")
+    #expect(found.marks.map(\.text) == ["Maestoso J = 83"])
   }
 }

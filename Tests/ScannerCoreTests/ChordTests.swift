@@ -205,6 +205,43 @@ struct ChordTests {
     #expect(directions.first?.first("sound")?.attributes["tempo"] == "144")
   }
 
+  @Test func laterMetronomeMarksSetTheTempoWhereTheyStand() throws {
+    let xml = Data(
+      """
+      <score-partwise><work><work-title></work-title></work>
+      <part-list><score-part id="P1"><part-name>Flute</part-name></score-part></part-list>
+      <part id="P1"><measure number="1"><attributes><divisions>2</divisions>
+      <time><beats>6</beats><beat-type>8</beat-type></time></attributes><note><duration>6</duration></note></measure>
+      <measure number="2"><note><duration>6</duration></note></measure>
+      <measure number="3"><note><duration>6</duration></note></measure></part>
+      </score-partwise>
+      """.utf8)
+    let source = DocumentScanResult(
+      xml: xml, rawXML: xml, seconds: 1, staffCount: 1, repairedMeasures: 0, pageCount: 1)
+    let result = try ScoreMetadataMusicXML.insertingRecognizedContent(
+      title: nil, composer: nil, arranger: nil,
+      staffText: [
+        ScoreTextDirection(voice: 0, system: 0, bar: 1, barCount: 3, text: "Poco agitato ♩ = 132", category: "tempo"),
+        ScoreTextDirection(voice: 0, system: 0, bar: 2, barCount: 3, text: "Slower = 66", category: "tempo"),
+      ], into: source)
+    let measures = try XMLNode.parse(result.xml).first("part")?.all("measure") ?? []
+    func mark(_ m: Int) -> (words: String?, unit: String?, dotted: Bool, bpm: String?, sound: String?) {
+      let d = measures[m].first("direction")
+      let types = d?.all("direction-type") ?? []
+      let metronome = types.compactMap { $0.first("metronome") }.first
+      return (types.compactMap { $0.first("words")?.text }.first, metronome?.first("beat-unit")?.text,
+              metronome?.first("beat-unit-dot") != nil, metronome?.first("per-minute")?.text,
+              d?.first("sound")?.attributes["tempo"])
+    }
+    let printed = mark(1)
+    #expect(printed.words == "Poco agitato")
+    #expect(printed.unit == "quarter" && !printed.dotted && printed.bpm == "132" && printed.sound == "132")
+    // no note printed: the bar's beat, a dotted quarter in 6/8
+    let bare = mark(2)
+    #expect(bare.words == "Slower")
+    #expect(bare.unit == "quarter" && bare.dotted && bare.bpm == "66" && bare.sound == "99")
+  }
+
   @Test func headerCueIsNotTempoAndStaysStaffText() throws {
     let xml = Data(
       """
