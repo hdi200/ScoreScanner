@@ -15,12 +15,21 @@ extension Copista {
     /// The gap between a pair's lines (two staff spaces) as a share of the page's width.
     static let gapRange = 0.004...0.06
 
-    /// The page's lines for finding pairs: ink is darker than halfway from the paper to the darkest ink (a grey
-    /// photocopy's paper is not ink), and only lines whose rows touch are joined (the staff finder's joining takes
-    /// a pair, close beside the wide gaps between systems, for one line split in two).
-    static func lines(_ g: Gray) -> [Line] {
+    /// A five-line staff the staff finder made of lines covering very unlike shares of the page: on a castanet
+    /// page, one pair's two lines taken together with the rows of a run of 32nd or quintuplet beams beside them.
+    /// The five lines of a printed staff cover alike. A page whose every staff is one of these is read as castanets
+    /// when it holds pairs.
+    static func uneven(_ s: InkStaff) -> Bool {
+      let score = s.lines.map(\.score)
+      return score.min()! < minScore * score.max()!
+    }
+
+    /// The page's lines for finding pairs: ink is darker than `cut` of the way from the paper to the darkest ink (a
+    /// grey photocopy's paper is not ink), and only lines whose rows touch are joined (the staff finder's joining
+    /// takes a pair, close beside the wide gaps between systems, for one line split in two).
+    static func lines(_ g: Gray, cut: Double = cuts[0]) -> [Line] {
       var out: [Line] = []
-      for line in inkLines(g, paperTol: 0.5, join: false) {
+      for line in inkLines(g, paperTol: cut, join: false) {
         if let prev = out.last, line.y - prev.y <= Double(prev.thickness + line.thickness) / 2 + 3 {
           let w0 = Double(prev.thickness), w1 = Double(line.thickness)
           out[out.count - 1] = Line(y: (prev.y * w0 + line.y * w1) / (w0 + w1), x0: min(prev.x0, line.x0),
@@ -36,11 +45,56 @@ extension Copista {
     /// The pairs of lines on a page whose staff finder found none of five: two long lines alike in reach, with no
     /// other long line near them. Empty when the page prints none.
     static func pairs(_ g: Gray) -> [(Line, Line)] {
-      let W = Double(g.width)
-      let wide = lines(g).filter { Double($0.x1 - $0.x0) > minExtent * W }
+      var best: [(Line, Line)] = []
+      for cut in cuts {
+        let found = pairs(lines(g, cut: cut), width: Double(g.width))
+        if found.count > best.count { best = found }
+      }
+      return best
+    }
+
+    /// The ink cuts tried for pairs, the most pairs kept: halfway to the darkest ink, and nearer the paper for a soft
+    /// photo, whose thin lines blur to a grey far paler than its noteheads.
+    static let cuts = [0.5, 0.3]
+
+    private static func pairs(_ all: [Line], width W: Double) -> [(Line, Line)] {
+      func reach(_ l: Line) -> Double { Double(l.x1 - l.x0) / W }
+      let wide = all.filter { reach($0) > minExtent }
       // printed lines are drawn solid; show-through and faint rules cover a small share of what they span
       let strongest = wide.map(\.score).max() ?? 0
       let long = wide.filter { $0.score >= minScore * strongest }
+      var out = pairs(long, W)
+      // a castanet page's long lines are its pairs (and a beam band or two); two lines of a five-line staff on
+      // a grey piano scan, read at the lighter cut, can look like a pair, but only among many other long lines
+      guard !out.isEmpty, Double(2 * out.count) >= pairShare * Double(long.count) else { return [] }
+      // a short line (the part's last, most often) holds a pair like the others: as thin, as solid over its own
+      // reach, the same gap apart, from the same left margin
+      let thick = out.flatMap { [$0.0.thickness, $0.1.thickness] }.max()!
+      let solid = long.map { $0.score / reach($0) }.max()!
+      let gaps = out.map { $0.1.y - $0.0.y }.sorted(), gap = gaps[gaps.count / 2]
+      let margin = out.map { Double(min($0.0.x0, $0.1.x0)) / W }.min()!
+      let short = all.filter {
+        (shortExtent...minExtent).contains(reach($0)) && $0.score / reach($0) >= minScore * solid
+          && $0.thickness <= thinTimes * thick && abs(Double($0.x0) / W - margin) < extentTol
+      }
+      let more = pairs((long + short).sorted { $0.y < $1.y }, W).filter { p in
+        short.contains { $0.y == p.0.y } && abs(p.1.y - p.0.y - gap) <= shortGapTol * gap
+      }
+      out = (out + more).sorted { $0.0.y < $1.0.y }
+      return out
+    }
+
+    /// A short pair reaches at least this share of the page's width, its lines at most `thinTimes` as thick as the
+    /// long pairs' thickest, its gap within `shortGapTol` of theirs.
+    static let shortExtent = 0.1, thinTimes = 2, shortGapTol = 0.15
+    /// The pairs' lines are at least this share of the page's long lines.
+    static let pairShare = 0.5
+
+    /// The pairs among lines (top to bottom): two lines alike in reach, the gap of a castanet staff apart, with no
+    /// other line like them near. Only lines as wide as the pair's, and thin like its lines, count as neighbours:
+    /// a long beam, a band of 32nd beams or show-through from the back of a photocopy starts and ends elsewhere or
+    /// is many times as thick.
+    private static func pairs(_ long: [Line], _ W: Double) -> [(Line, Line)] {
       var out: [(Line, Line)] = []
       var i = 0
       while i + 1 < long.count {
@@ -48,10 +102,10 @@ extension Copista {
         func alike(_ p: Line, _ q: Line) -> Bool {
           abs(Double(p.x0 - q.x0)) < extentTol * W && abs(Double(p.x1 - q.x1)) < extentTol * W
         }
-        // only lines as wide as the pair's count as neighbours: a long beam or show-through from the back of a
-        // photocopy starts and ends elsewhere
+        let thin = thinTimes * max(a.thickness, b.thickness, 2)
         let alone = !long.indices.contains { j in
-          j != i && j != i + 1 && alike(long[j], a) && long[j].y > a.y - isolation * gap && long[j].y < b.y + isolation * gap
+          j != i && j != i + 1 && alike(long[j], a) && long[j].thickness <= thin
+            && long[j].y > a.y - isolation * gap && long[j].y < b.y + isolation * gap
         }
         if alike(a, b) && alone && gapRange.contains(gap / W) {
           out.append((a, b))

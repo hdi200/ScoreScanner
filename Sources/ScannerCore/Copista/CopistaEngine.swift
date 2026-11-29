@@ -129,10 +129,12 @@ extension Copista {
       progress("Finding staff lines")
       var page = page
       let lines = inkLines(page)
-      var ink = staves(lines).spacing
-      // no five-line staff, but castanet staves of two lines: drawn out to five and read as castanets
+      let found = staves(lines)
+      var ink = found.spacing
+      // no five-line staff (or only ones made of unlike lines, `TwoLine.uneven`), but castanet staves of two
+      // lines: drawn out to five and read as castanets
       var castanets = false
-      if ink == 0 {
+      if found.staves.allSatisfy(TwoLine.uneven) {
         let pairs = TwoLine.pairs(page)
         if !pairs.isEmpty {
           page = TwoLine.drawn(page, pairs)
