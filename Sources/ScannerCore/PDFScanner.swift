@@ -85,7 +85,9 @@ extension PDFScanner {
         try autoreleasepool {
           guard let page = document.page(at: number) else { throw ScannerError.invalid("Missing PDF page") }
           let carried = pages.last.flatMap { Scanner.lastMeter(of: $0.xml) }
-          let scan = try Scanner.scan(image: render(page, width: renderWidth), models: models, carriedMeter: carried) {
+          let ending = pages.last.flatMap { Scanner.lastClefAndKey(of: $0.xml) }
+          let scan = try Scanner.scan(image: render(page, width: renderWidth), models: models, carriedMeter: carried,
+                                      carriedClef: ending?.clef, carriedKey: ending?.key) {
             progress("Page \(number) of \(pageCount): \($0)")
           }
           // the page's pixels are not kept once it is read
@@ -98,7 +100,17 @@ extension PDFScanner {
       catch { throw ScannerError.invalid("Page \(number): \(error.localizedDescription)") }
     }
     progress("Combining \(pageCount) pages")
-    return try combine(pages: pages, title: title, seconds: Date().timeIntervalSince(start))
+    let combined = try combine(pages: pages, title: title, seconds: Date().timeIntervalSince(start))
+    // multi-bar rests and repeat signs as the bars they stand for
+    let expanded = ScoreExpandedBars.expanded(combined.xml)
+    guard !expanded.added.isEmpty else { return combined }
+    var result = DocumentScanResult(
+      xml: ScoreValidityMusicXML.repaired(expanded.xml), rawXML: ScoreExpandedBars.expanded(combined.rawXML).xml,
+      seconds: combined.seconds, staffCount: combined.staffCount, repairedMeasures: combined.repairedMeasures,
+      pageCount: combined.pageCount)
+    result.partLabels = combined.partLabels
+    result.bars = ScoreExpandedBars.shifted(combined.bars, by: expanded.added)
+    return result
   }
 
   static func render(_ page: CGPDFPage, width: Int = renderWidth) throws -> Data {

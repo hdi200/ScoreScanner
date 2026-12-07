@@ -122,6 +122,8 @@ extension Copista {
     var revised: [Int: [Double]] = [:]
     /// Bars filled with rhythm slashes (`Slashes.bars`), by layout staff and bar: how many slashes were found.
     var slashBars: [Int: [Int: Int]] = [:]
+    /// Multi-bar rests by layout staff and bar, with the number of bars printed over each (`MultiRests.counts`).
+    var multiRestCounts: [Int: [Int: Int]] = [:]
     /// Layout staves whose opening clef is followed by bare paper (`Writer.bareKeyStaves`); empty when unknown.
     var bareKeyStaves: Set<Int> = []
     /// A page of castanet staves drawn out from two lines to five (`TwoLine`): every staff is written as castanets.

@@ -175,16 +175,19 @@ public enum ScoreReader {
     var textSystemOffsets: [Int: Int] = [:]
     // Reading notes is processor work while the text readers wait on the model, and the two overlap almost
     // completely, so the next page is read while this one's text is. One page of lookahead bounds memory. Each
-    // page starts in the meter the page before it ended in.
-    func scanPage(_ index: Int, carriedMeter: String?) -> Task<ScanResult, Error> {
+    // page starts in the meter (and a one-staff part in the clef and key) the page before it ended in.
+    func scanPage(_ index: Int, after previous: Data?) -> Task<ScanResult, Error> {
+      let carriedMeter = previous.flatMap { Scanner.lastMeter(of: $0) }
+      let ending = previous.flatMap { Scanner.lastClefAndKey(of: $0) }
       let prefix = "Page \(index + 1) of \(count): "
       return Task.detached(priority: .userInitiated) {
         let image = try render(index)
-        return try Scanner.scan(image: image, models: models, carriedMeter: carriedMeter) { progress(prefix + $0) }
+        return try Scanner.scan(image: image, models: models, carriedMeter: carriedMeter, carriedClef: ending?.clef,
+                                carriedKey: ending?.key) { progress(prefix + $0) }
       }
     }
     if options.usesAppleModel { AppleChordReader.prewarm(preferPrivateCloud: options.preferPrivateCloud) }
-    var pending: Task<ScanResult, Error>? = scanPage(0, carriedMeter: nil)
+    var pending: Task<ScanResult, Error>? = scanPage(0, after: nil)
     for index in 0..<count {
       try Task.checkCancellation()
       let number = index + 1
@@ -198,7 +201,7 @@ public enum ScoreReader {
         } onCancel: {
           current.cancel()
         }
-        pending = number < count ? scanPage(number, carriedMeter: Scanner.lastMeter(of: scan.xml)) : nil
+        pending = number < count ? scanPage(number, after: scan.xml) : nil
         page = try await readPage(
           scan, number: number, header: index == 0, options: options, local: local, localText: localText,
           prefix: prefix, progress: progress)
@@ -419,11 +422,13 @@ public enum ScoreReader {
     score: DocumentScanResult, metadata: AppleScoreMetadata?, chords: AppleChordAnalysis,
     text: AppleScoreTextAnalysis, crops: [ChordCropImage]
   ) -> ScoreReading {
-    let xml = ScoreValidityMusicXML.repaired(score.xml)
-    let raw = score.rawXML == score.xml ? xml : ScoreValidityMusicXML.repaired(score.rawXML)
+    // multi-bar rests and repeat signs written out as the bars they stand for, now that nothing places by bar
+    let expanded = ScoreExpandedBars.expanded(score.xml)
+    let xml = ScoreValidityMusicXML.repaired(expanded.xml)
+    let raw = score.rawXML == score.xml ? xml : ScoreValidityMusicXML.repaired(ScoreExpandedBars.expanded(score.rawXML).xml)
     var finalScore = DocumentScanResult(xml: xml, rawXML: raw, seconds: score.seconds, staffCount: score.staffCount,
       repairedMeasures: score.repairedMeasures, pageCount: score.pageCount)
-    finalScore.bars = ScoreBars.checked(score.bars, against: xml)
+    finalScore.bars = ScoreBars.checked(ScoreExpandedBars.shifted(score.bars, by: expanded.added), against: xml)
     let score = finalScore
     var chords = chords
     chords.counts?.placedInScore = chordCount(in: score.xml)

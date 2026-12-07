@@ -49,9 +49,11 @@ public enum Scanner {
 
   /// Fully local scan of one page image (any size; a camera photo's orientation is applied).
   /// `carriedMeter`: the meter the previous page of the same score ended in, from `lastMeter(of:)`, so a page
-  /// that prints no time signature keeps it.
+  /// that prints no time signature keeps it. `carriedClef` / `carriedKey`: the clef and key it ended in, from
+  /// `lastClefAndKey(of:)`, so a one-staff part whose first line prints no clef keeps them.
   public static func scan(
     image: Data, models: URL = bundledModels, title: String = "", carriedMeter: String? = nil,
+    carriedClef: String? = nil, carriedKey: Int? = nil,
     progress: @Sendable (String) -> Void = { _ in }
   ) throws -> ScanResult {
     guard available(models: models) else { throw ScannerError.invalid("The recognition models are missing") }
@@ -60,7 +62,7 @@ public enum Scanner {
     let engine = try Copista.Engine(models: models)
     progress("Preparing the original image")
     let (page, straightening) = Copista.straightenedWithMap(try Copista.decodeGray(image))
-    let read = try engine.read(page, title: title, carriedMeter: carriedMeter, progress: progress)
+    let read = try engine.read(page, title: title, carriedMeter: carriedMeter, carriedClef: carriedClef, carriedKey: carriedKey, progress: progress)
     guard read.xml.contains("<pitch>") || read.reading.castanets && read.xml.contains("<unpitched>") else { throw ScannerError.invalid("No readable music was found") }
     progress("Finding chord symbols")
     let chordWords = Copista.Writer.sortedFromNotation(Copista.Writer.withoutTupletNumbers(ChordFinder.find(
@@ -71,7 +73,7 @@ public enum Scanner {
     let fakeDynamics = Copista.Writer.dynamicsInWords(read.reading, chordWords)
     if !fakeDynamics.isEmpty {
       for i in fakeDynamics { read.reading.tok[i]?.realP = 0 }
-      written = ScoreValidityMusicXML.repaired(Copista.Tidy.apply(Copista.Writer.write(read.reading, title: title, carriedMeter: carriedMeter)))
+      written = ScoreValidityMusicXML.repaired(Copista.Tidy.apply(Copista.Writer.write(read.reading, title: title, carriedMeter: carriedMeter, carriedClef: carriedClef, carriedKey: carriedKey)))
     }
     let xml = Data(written.utf8)
     // Where each staff and its measures sit, so the chord and text passes can crop the page and place what
@@ -100,4 +102,8 @@ public enum Scanner {
 
   /// The meter a page's score ends in, for `scan(carriedMeter:)` on the next page.
   public static func lastMeter(of xml: Data) -> String? { CopistaMerge.lastMeter(xml) }
+
+  /// The clef and key (fifths) a one-staff, one-part page's score ends in, for `scan(carriedClef:carriedKey:)` on
+  /// the next page. Nil for any other score.
+  public static func lastClefAndKey(of xml: Data) -> (clef: String, key: Int?)? { CopistaMerge.lastClefAndKey(xml) }
 }

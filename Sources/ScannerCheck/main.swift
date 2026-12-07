@@ -58,6 +58,15 @@ do {
         let result = try PDFScanner.scan(data: Data(contentsOf: input), models: models) { print($0) }
         try result.xml.write(to: output)
         print("PDF PASS: \(result.pageCount) pages, \(result.staffCount) staffs, \(result.seconds)s")
+    case "--render-pdf":
+        // each page as the readers render it (OUTPUT is a folder; MODELS is ignored), for --copista
+        let data = try Data(contentsOf: input)
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+        for index in 0..<(try PDFScanner.pageCount(data: data)) {
+            try PDFScanner.renderPage(data: data, pageIndex: index)
+                .write(to: output.appendingPathComponent("page-\(index + 1).png"))
+        }
+        print("rendered \(try PDFScanner.pageCount(data: data)) pages")
     case "--chordfind-scan":
         print(try ChordFinderInspect.runScan(image: input, models: models, output: output))
     case "--chordfind":

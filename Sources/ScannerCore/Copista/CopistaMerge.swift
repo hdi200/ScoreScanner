@@ -155,6 +155,26 @@ enum CopistaMerge {
     return meter
   }
 
+  /// The clef and key a one-staff, one-part page's score ends in (the writer's clef names, fifths), for the next
+  /// page's `Writer.write(carriedClef:carriedKey:)`. Nil for any other score.
+  static func lastClefAndKey(_ xml: Data) -> (clef: String, key: Int?)? {
+    guard let root = try? XMLNode.parse(xml), root.all("part").count == 1, let part = root.first("part") else { return nil }
+    var clef: String?, key: Int?
+    for m in part.all("measure") {
+      for a in m.all("attributes") {
+        if let s = a.first("staves")?.text, Int(s) ?? 1 > 1 { return nil }
+        for c in a.all("clef") {
+          guard let sign = c.first("sign")?.text else { continue }
+          let line = Int(c.first("line")?.text ?? "")
+          let octave = Int(c.first("clef-octave-change")?.text ?? "") ?? 0
+          clef = Copista.Writer.clefXML.first { $0.value.0 == sign && $0.value.1 == line && $0.value.2 == octave && $0.key != "other" }?.key
+        }
+        if let f = a.first("key")?.first("fifths")?.text { key = Int(f) }
+      }
+    }
+    return clef.map { ($0, key) }
+  }
+
   /// How long a measure runs (in its divisions): the furthest any voice reaches.
   static func measureLength(_ m: XMLNode) -> Int {
     var cursor = 0, end = 0

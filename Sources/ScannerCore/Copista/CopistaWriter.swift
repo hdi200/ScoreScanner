@@ -148,6 +148,10 @@ extension Copista {
     var bracketStarts: [Double] = []
     var multirest: Int?
     var repeatBar = false
+    /// The written bar stands for this many (a multi-bar rest, a multi-bar repeat sign inside one bar box): the
+    /// measures after the first are added once the score is whole (`ScoreExpandedBars`), each a copy of the
+    /// measure `expandLag` before it.
+    var expand = 1, expandLag = 1
     var endClef: String?
     var meter = false
     /// A bar of rhythm slashes, written with MusicXML's slash measure style.
@@ -394,7 +398,7 @@ extension Copista {
     }
 
     static func seenClef(_ rd: Reading, _ staff: Int, _ bar: Int, _ read: String) -> String {
-      let detected = rd.layout.syms.filter { $0.staff == staff && $0.bar == bar && $0.cls.hasPrefix("clef_") }
+      let detected = rd.layout.syms.filter { $0.staff == staff && $0.bar == bar && $0.cls.hasPrefix("clef_") && clefShaped(rd, $0) }
       return seenClef(read, detected: detected.map { clefOfCls($0.cls) })
     }
 
@@ -609,21 +613,72 @@ extension Copista {
     static func barState(_ rd: Reading, _ staff: Int, _ bar: Int, _ prev: BarState, first: Bool = false,
                          ensemble: Bool = true) -> BarState {
       var state = prev
-      if let r = rd.tok[rd.layout.staves[staff].bars[bar]], r.hasBarHeads {
-        if let k = r.key, first || k == prev.key || keySignatureSeen(rd, staff, bar) {
+      let head = rd.tok[rd.layout.staves[staff].bars[bar]]
+      if let r = head, r.hasBarHeads {
+        // a later line reprints its key: a change there needs a signature the detector read with the same count
+        // (however unsure of it), not one it read as another key
+        let seen = bar == 0 ? lineKeySeen(rd, staff, bar, r.key) : keySignatureSeen(rd, staff, bar)
+        if let k = r.key, first || k == prev.key || seen {
           state.key = first && k != 0 && keyBorrowed(rd, staff, bar) ? 0 : k
         }
         if let t = r.time { state.time = t }
         if let c = r.clef {
           // a page's first bar takes the reader's clef, but a lead sheet's (one or two parts) only turns into
           // percussion on a sure percussion clef: its bare first lines were read as drums
+          // a clef too tall to be one (`clefShaped`) does not make the reader's C clef the page's first either
+          let misshapen = c.hasPrefix("C") && rd.layout.syms.contains { s in
+            s.staff == staff && s.bar == bar && family(cls(rd, s.i)) == "clef" && !clefShaped(rd, s)
+          }
           let seen = c == prev.clef || clefSeen(rd, staff, bar, to: c)
-            || first && (c != "perc" || ensemble)
+            || first && (c != "perc" || ensemble) && !misshapen
           if seen { state.clef = seenClef(rd, staff, bar, c) }
         }
       }
+      // a clef printed at a bar's start, before its first note, where the reader gave the bar none (a part
+      // switching to bass clef after a repeat sign): the bar is in it
+      if head?.clef == nil, !rd.castanets, let c = openingClef(rd, staff, bar) { state.clef = c }
+      // the reader gave the page's opening no key: a key signature it and the detector both see gives it
+      if first, head?.key == nil, let k = detectedKey(rd, staff, bar) { state.key = k }
       if rd.castanets { state.clef = "perc"; state.key = 0 }
       return state
+    }
+
+    /// A pitched clef printed at a bar's start, if any: the leftmost real one of a clef's shape in the bar's left
+    /// half, before its first note or rest (a clef after them, by the closing bar line, is for the next bar).
+    static func openingClef(_ rd: Reading, _ staff: Int, _ bar: Int) -> String? {
+      let L = rd.layout, st = L.staves[staff]
+      let left = L.syms[st.bars[bar]].box.0
+      let right = bar + 1 < st.bars.count ? L.syms[st.bars[bar + 1]].box.0 : st.x1
+      let mine = L.syms.filter { $0.staff == staff && $0.bar == bar && isReal(rd, $0.i) }
+      let firstX = mine.filter { ["note", "rest", "mRest", "multiRest"].contains(family(cls(rd, $0.i))) }.map(\.cx).min()
+        ?? .infinity
+      return mine.filter { s in
+        family(cls(rd, s.i)) == "clef" && clefOfCls(cls(rd, s.i)) != "perc" && clefOfCls(cls(rd, s.i)) != "other"
+          && s.cx < firstX && s.cx < (left + right) / 2 && clefShaped(rd, s)
+      }.min { $0.cx < $1.cx }.map { seenClef(rd, $0) }
+    }
+
+    /// The fifths a key signature symbol stands for ("keySig_3f" is -3), nil for a bare "keySig".
+    static func keyOfCls(_ c: String) -> Int? {
+      guard c.hasPrefix("keySig_") else { return nil }
+      let name = c.dropFirst("keySig_".count)
+      if name == "0" { return 0 }
+      guard let n = Int(name.dropLast()) else { return nil }
+      return name.hasSuffix("f") ? -n : name.hasSuffix("s") ? n : nil
+    }
+
+    /// The key of the surest real key signature in a bar, if it names one.
+    static func detectedKey(_ rd: Reading, _ staff: Int, _ bar: Int) -> Int? {
+      rd.layout.syms.filter { s in s.staff == staff && s.bar == bar && isReal(rd, s.i) && family(cls(rd, s.i)) == "keySig" }
+        .max { $0.p < $1.p }.flatMap { keyOfCls(cls(rd, $0.i)) }
+    }
+
+    /// Whether a line's opening key `k` is printed: a real signature the detector read with that count.
+    static func lineKeySeen(_ rd: Reading, _ staff: Int, _ bar: Int, _ k: Int?) -> Bool {
+      guard let k else { return false }
+      return rd.layout.syms.contains { s in
+        s.staff == staff && s.bar == bar && isReal(rd, s.i) && keyOfCls(s.cls) == k
+      }
     }
 
     /// The detector's surest bar line taken for a percussion clef (a Real Book's hand-drawn "‖:" at 0.85); real
@@ -631,11 +686,21 @@ extension Copista {
     /// part's first bar there takes the reader's clef as it is.
     static let percussionClefP = 0.9
 
+    /// A C clef spans the staff (about 4 spaces); one this many spaces tall is something else read as one, such as
+    /// a thick double bar with a bracket at a line's start.
+    static let tallestCClefSp = 6.0
+
+    /// Whether a detected clef has a clef's height: C clefs taller than `tallestCClefSp` do not.
+    static func clefShaped(_ rd: Reading, _ s: Sym) -> Bool {
+      guard clefOfCls(cls(rd, s.i)).hasPrefix("C"), s.staff >= 0, s.staff < rd.layout.staves.count else { return true }
+      return (s.box.3 - s.box.1) <= tallestCClefSp * rd.layout.staves[s.staff].sp
+    }
+
     /// Whether a clef is printed in the bar for a change to `to`: a pitched clef for a pitched one, a sure
     /// percussion clef for percussion.
     static func clefSeen(_ rd: Reading, _ staff: Int, _ bar: Int, to: String) -> Bool {
       rd.layout.syms.contains { s in
-        s.staff == staff && s.bar == bar && isReal(rd, s.i) && family(cls(rd, s.i)) == "clef"
+        s.staff == staff && s.bar == bar && isReal(rd, s.i) && family(cls(rd, s.i)) == "clef" && clefShaped(rd, s)
           && (to == "perc" ? clefOfCls(cls(rd, s.i)) == "perc" && s.p >= percussionClefP : clefOfCls(cls(rd, s.i)) != "perc")
       }
     }
@@ -699,6 +764,36 @@ extension Copista {
       return out
     }
 
+    /// The bars bar repeat signs stand for, by layout staff and bar: each copies the bar `lag` bars back (counted in
+    /// bars with music), and stands for `expand` bars. A one-bar sign (%) repeats the bar before. A two-bar sign
+    /// printed on the bar line between two bars repeats the two bars before them, one each; printed inside one
+    /// bar box (charts that save room so) that box stands for both. The detector is seldom sure of these signs,
+    /// so a sign on the staff counts at the layout's lower confidence even where the reader doubts it.
+    static func repeatSigns(_ rd: Reading) -> [Int: [Int: (lag: Int, expand: Int)]] {
+      let L = rd.layout
+      var out: [Int: [Int: (lag: Int, expand: Int)]] = [:]
+      for s in L.syms where s.staff >= 0 && s.staff < L.staves.count && s.bar >= 0 {
+        let c = cls(rd, s.i), f = family(c)
+        guard f == "mRpt" || f == "multiRpt" else { continue }
+        let st = L.staves[s.staff], sp = st.sp
+        guard isReal(rd, s.i) || s.p >= Front.repeatSignMinP && st.y0 <= s.cy && s.cy <= st.y1 else { continue }
+        guard f == "multiRpt" else {
+          out[s.staff, default: [:]][s.bar] = (1, 1)
+          continue
+        }
+        let n = 2
+        // the nearest bar line inside the line, by the bars' left edges
+        let lines = st.bars.indices.dropFirst().map { (j: $0, x: L.syms[st.bars[$0]].box.0) }
+        if let near = lines.min(by: { abs($0.x - s.cx) < abs($1.x - s.cx) }),
+           abs(near.x - s.cx) <= max(sp, (s.box.2 - s.box.0) / 2) {
+          for j in (near.j - 1)...near.j { out[s.staff, default: [:]][j] = (n, 1) }
+        } else {
+          out[s.staff, default: [:]][s.bar] = (n, n)
+        }
+      }
+      return out
+    }
+
     static func keySignatureSeen(_ rd: Reading, _ staff: Int, _ bar: Int) -> Bool {
       rd.layout.syms.contains { s in
         s.staff == staff && s.bar == bar && isReal(rd, s.i) && family(cls(rd, s.i)) == "keySig"
@@ -710,7 +805,7 @@ extension Copista {
       let L = rd.layout
       let st = L.staves[staff], sp = st.sp
       let syms = Front.stableSorted(L.syms.filter { $0.staff == staff && $0.bar == bar && isReal(rd, $0.i) && $0.fam != "measure" }) { $0.cx < $1.cx }
-      let clefSyms = rd.castanets ? [] : syms.filter { family(cls(rd, $0.i)) == "clef" }
+      let clefSyms = rd.castanets ? [] : syms.filter { family(cls(rd, $0.i)) == "clef" && clefShaped(rd, $0) }
       let clefChanges = clefSyms.map { ($0.cx, seenClef(rd, $0)) }.sorted { a, b in a.0 != b.0 ? a.0 < b.0 : a.1 < b.1 }
       let notesX = syms.filter { ["note", "rest"].contains(family(cls(rd, $0.i))) }.map(\.cx)
       let firstX = notesX.min() ?? .infinity
@@ -773,7 +868,7 @@ extension Copista {
           }
         } else if f == "barLine" {
           if c == "barLine_repeat_start" && s.cx < bmid { marks.left = "repeat_start" } else if barRight[c] != nil && s.cx >= bmid { marks.right = c }
-        } else if f == "clef" && s.cx > firstX {
+        } else if f == "clef" && s.cx > firstX && clefShaped(rd, s) {
           dirs.append(Dir(x: s.cx, kind: "clef", payload: seenClef(rd, s)))
         }
       }
@@ -1738,7 +1833,11 @@ extension Copista {
 
     /// `carriedMeter`: the meter the previous page ended in. A page that prints no time signature at its start
     /// is still in that meter, so it is used instead of a guess from this page's rhythms.
-    static func write(_ rd: Reading, title: String? = nil, carriedMeter: String? = nil) -> String {
+    /// `carriedClef` / `carriedKey`: the clef and key the previous page ended in (`CopistaMerge.lastClefAndKey`).
+    /// A one-staff part that prints no clef at the page's start (a part printing it on some lines only) is still in
+    /// them, so its first bar is read as any later line's: the reader's clef or key only where one is printed.
+    static func write(_ rd: Reading, title: String? = nil, carriedMeter: String? = nil, carriedClef: String? = nil,
+                      carriedKey: Int? = nil) -> String {
       let L = rd.layout
       let plans = planParts(rd)
       let place = alignSystems(rd, plans)
@@ -1771,8 +1870,10 @@ extension Copista {
         columns += (0..<ncol).map { (si, $0) }
       }
       let singlePart = plans.count == 1
+      let singleStaff = singlePart && plans[0].count == 1
 
       let brackets = bracketMarks(rd)
+      let repeats = repeatSigns(rd)
       func build(_ opening: String?, fitBars: Bool = false) -> ([[[StaffBar?]]], [Double]) {
         var built: [[[StaffBar?]]] = []
         var fit: [Double] = []
@@ -1780,8 +1881,8 @@ extension Copista {
           var state = [BarState](repeating: BarState(), count: pl.count)
           var first = [Bool](repeating: true, count: pl.count)
           var measures: [[StaffBar?]] = []
-          var prevEvents = [[Event]?](repeating: nil, count: pl.count)
-          var prevSlash = [Bool](repeating: false, count: pl.count)
+          // each staff's bars with music so far (a repeated bar counts as the bars it copies), for repeat signs
+          var history = [[(events: [Event], slash: Bool)]](repeating: [], count: pl.count)
           for (si, c) in columns {
             let sy = L.systems[si]
             var m: [StaffBar?] = []
@@ -1790,7 +1891,16 @@ extension Copista {
               let cols = sy.columns[sy.staves.firstIndex(of: staff)!]
               let bars = cols.indices.filter { cols[$0] == c }
               guard let j = bars.first else { m.append(nil); continue }
-              state[ki] = barState(rd, staff, j, state[ki], first: first[ki], ensemble: plans.count >= 3)
+              var opensPage = first[ki]
+              if opensPage, singleStaff, let clef = carriedClef, clefXML[clef] != nil, clef != "perc", !rd.castanets,
+                 !L.syms.contains(where: { s in
+                   s.staff == staff && s.bar == j && isReal(rd, s.i) && family(cls(rd, s.i)) == "clef" && clefShaped(rd, s)
+                 }) {
+                state[ki].clef = clef
+                state[ki].key = carriedKey ?? state[ki].key
+                opensPage = false
+              }
+              state[ki] = barState(rd, staff, j, state[ki], first: opensPage, ensemble: plans.count >= 3)
               if first[ki] {
                 first[ki] = false
                 if let opening { state[ki].time = opening }
@@ -1812,14 +1922,25 @@ extension Copista {
                 ev = slashes
                 marks.slash = true
               }
-              if marks.repeatBar && ev.isEmpty, let prev = prevEvents[ki], !prev.isEmpty {
-                ev = prev.map { e in let c = e.copy(); c.copied = true; return c }
-                marks.slash = prevSlash[ki]
+              var copies: [(events: [Event], slash: Bool)] = []
+              if ev.isEmpty, let sign = repeats[staff]?[j], history[ki].count >= sign.lag {
+                // the bars the sign repeats, the first written here and the rest (a sign inside one bar box standing
+                // for several) added later
+                let from = history[ki].count - sign.lag
+                copies = (0..<sign.expand).map { t in history[ki][from + t] }
+                ev = copies[0].events.map { e in let c = e.copy(); c.copied = true; return c }
+                marks.slash = copies[0].slash
+                if sign.expand > 1 { marks.expand = sign.expand; marks.expandLag = sign.lag }
+              } else if bars.count == 1, let n = rd.multiRestCounts[staff]?[j] {
+                // a multi-bar rest: one whole-bar rest, the bars after it added at the end
+                let e = Event(x: L.syms[L.staves[staff].bars[j]].box.0, kind: "mrest"); e.voice = 1
+                ev = [e]
+                marks.multirest = n
+                marks.expand = n
               }
-              prevSlash[ki] = marks.slash
               let vs = voices(ev, L.staves[staff].sp, singleStaffPart: pl.count == 1, barLen: timeLen(state[ki].time), score: &fit,
                               fitBar: fitBars)
-              if !ev.isEmpty { prevEvents[ki] = ev }
+              if !copies.isEmpty { history[ki] += copies } else if !ev.isEmpty { history[ki].append((ev, marks.slash)) }
               m.append(StaffBar(staff: staff, bar: j, voices: vs, dirs: dirs, marks: marks, state: state[ki]))
               if let ec = marks.endClef { state[ki].clef = ec }
             }
@@ -1886,6 +2007,19 @@ extension Copista {
       div = min(div, 10080)
       func units(_ q: Q) -> Int { max(0, roundHalfEven(q * Q(div))) }
 
+      // bars standing for several (multi-bar rests and repeat signs) where everything else in the column is silent:
+      // marked for `ScoreExpandedBars`, which adds the other measures once the score is whole
+      var expandAt: [Int: (count: Int, lag: Int)] = [:]
+      for mi in columns.indices {
+        let bars = built.flatMap { mi < $0.count ? $0[mi] : [] }.compactMap { $0 }
+        let signs = bars.filter { $0.marks.expand > 1 }
+        guard let s = signs.first,
+              signs.allSatisfy({ $0.marks.expand == s.marks.expand && $0.marks.expandLag == s.marks.expandLag }),
+              bars.filter({ $0.marks.expand <= 1 }).allSatisfy({ !$0.voices.values.joined().contains { $0.kind == "note" } })
+        else { continue }
+        expandAt[mi] = (s.marks.expand, s.marks.expandLag)
+      }
+
       for (n, (pl, measures)) in zip(plans, built).enumerated() {
         let part = root.sub("part", nil, [("id", "P\(n + 1)")])
         dropDanglingGraceSlurs(measures.joined().compactMap { $0 }.flatMap { st in st.voices.order.sorted().map { st.voices[$0]! } })
@@ -1900,6 +2034,11 @@ extension Copista {
         for (mi, staves) in measures.enumerated() {
           number += 1
           let meas = part.sub("measure", nil, [("number", number)])
+          if let ex = expandAt[mi] {
+            // the part with the sign copies the bars it repeats; the others (and a rest) copy their own silent bar
+            let lag = staves.contains { ($0?.marks.expand ?? 1) > 1 } ? ex.lag : 1
+            meas.set("id", ScoreExpandedBars.marker(count: ex.count, lag: lag, part: n + 1, measure: number))
+          }
           // the page's own line breaks, so a system's measures can be found again (chord placement, layout)
           if mi > 0 && mi < columns.count && columns[mi].1 == 0 { meas.sub("print", nil, [("new-system", "yes")]) }
           guard let first = staves.compactMap({ $0 }).first else {

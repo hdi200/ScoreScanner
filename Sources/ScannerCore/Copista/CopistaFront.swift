@@ -88,6 +88,7 @@ extension Copista {
     static let mergeIoU = 0.5, measureMinP = 0.25, measureMinW = 2.0, measureLowP = 0.08, grpMinP = 0.3
     static let alignTolSp = 2.0, alignFrac = 0.7, assignMaxSp = 10.0, emptyBarMaxSp = 4.0, courtesyMaxSp = 3.0
     static let inkLink = 0.85, inkSplit = 0.4, inkSplitBars = 0.3, staffPaperTol = 0.04, pale = 0.12
+    static let repeatSignFams: Set<String> = ["mRpt", "multiRpt"], repeatSignMinP = 0.1, wideEmptyBarSp = 6.0
 
     static func median<T: Comparable>(index values: [T]) -> T { values.sorted()[values.count / 2] }
 
@@ -1010,6 +1011,9 @@ extension Copista {
         if $0.2 != $1.2 { return $0.2 < $1.2 }
         return $0.3 < $1.3
       }
+      let signs = syms.filter { s in
+        repeatSignFams.contains(s.fam) && s.p >= repeatSignMinP && S.contains { st in st.y0 <= s.cy && s.cy <= st.y1 }
+      }
       var clusters: [[(Double, Int, String, Double)]] = []
       for c in cand {
         if let last = clusters.last?.last, c.0 - last.0 <= sp { clusters[clusters.count - 1].append(c) } else { clusters.append([c]) }
@@ -1028,7 +1032,8 @@ extension Copista {
         let ink = S.map { st in xr.map { inkRun(mask, x: Double($0), y0: st.y0 + 1, y1: st.y1 - 1, reach: 2) }.max()! >= 0.9 }
         let withLine = Set(lines.map(\.1))
         let firm = lines.map(\.3).max() ?? 0
-        let ok: Bool
+        // a bar repeat sign's slanted strokes read as a bar line: inside one, only a line of ink down the staff is
+        var ok: Bool
         if n >= 2 {
           let inkCount = Double(ink.filter { $0 }.count)
           // a column of ink through every staff with nothing else to show for it can be stems that happen to line
@@ -1042,6 +1047,9 @@ extension Copista {
           let edges = cl.filter { $0.2 == "edge" }
           ok = (ink[0] && (firm >= 0.5 || edges.count >= 2)) || firm >= 0.85
         }
+        if ok, signs.contains(where: { $0.box.0 <= x && x <= $0.box.2 }) {
+          ok = Double(ink.filter { $0 }.count) >= max(1, 0.75 * Double(n))
+        }
         if ok { cuts.append(x) }
       }
       cuts = (cuts + (forced[sy.staves[0]] ?? [])).sorted()
@@ -1054,10 +1062,62 @@ extension Copista {
         xs.remove(at: k == 0 ? k + 1 : k)
       }
       let musicFams: Set<String> = ["note", "rest", "mRest", "multiRest", "mRpt", "multiRpt"]
-      let music = syms.filter { musicFams.contains($0.fam) && $0.p >= 0.4 && S[0].y0 - 4 * sp <= $0.cy && $0.cy <= S[n - 1].y1 + 4 * sp }
-      func empty(_ a: Double, _ b: Double) -> Bool { !music.contains { a <= $0.cx && $0.cx <= b } }
-      while xs.count > 2 && empty(xs[xs.count - 2], xs[xs.count - 1]) { xs.remove(at: xs.count - 2) }
-      while xs.count > 2 && empty(xs[0], xs[1]) { xs.remove(at: 1) }
+      // a bar repeat sign fills its bar (or, for two bars, sits on the line between them); the detector is seldom
+      // sure of one (0.1-0.35 on printed and hand-copied charts), so a sign on the staff keeps its bars apart
+      let music = syms.filter { s in
+        guard musicFams.contains(s.fam), S[0].y0 - 4 * sp <= s.cy, s.cy <= S[n - 1].y1 + 4 * sp else { return false }
+        return s.p >= 0.4 || repeatSignFams.contains(s.fam) && s.p >= repeatSignMinP && S.contains { st in st.y0 <= s.cy && s.cy <= st.y1 }
+      }
+      // An empty stretch at either end of the line is not a bar (a courtesy sign past the last bar line, the clef
+      // and key before the first), unless it is as wide as a bar and closed by a bar line: an empty bar so printed
+      // stands for something the detector missed (a bar repeat sign, a rest), and merging it into its neighbour
+      // writes one bar of twice the length.
+      let prefix = syms.filter { s in
+        ["clef", "keySig", "meterSig"].contains(s.fam) && s.p >= 0.3 && S.contains { st in st.y0 - sp <= s.cy && s.cy <= st.y1 + sp }
+      }
+      func closed(_ x: Double) -> Bool {
+        S.allSatisfy { st in stride(from: x - sp, through: x + 0.3 * sp, by: 2).contains { inkRun(mask, x: $0, y0: st.y0 + 1, y1: st.y1 - 1, reach: 1) >= 0.9 } }
+      }
+      /// Where a stretch's music can start: past any clef, key or meter in it.
+      func start(_ a: Double, _ b: Double) -> Double {
+        prefix.filter { a <= $0.cx && $0.cx <= b }.map(\.box.2).max().map { max(a, $0) } ?? a
+      }
+      // whether the staff lines run through most of a stretch: the staff as found can reach into the margin left
+      // of the system's bar line (a page's shadow or gutter), which is no bar
+      func staffed(_ a: Double, _ b: Double) -> Bool {
+        let x0 = max(0, Int(a)), x1 = min(mask.width, Int(b))
+        guard x1 > x0 else { return false }
+        return S.allSatisfy { st in
+          let pad = max(1, Int(0.5 * sp))
+          func lined(_ y: Double, _ x: Int) -> Bool {
+            (max(0, Int(y) - pad)...min(mask.height - 1, Int(y) + pad)).contains { mask[$0, x] }
+          }
+          let n = stride(from: x0, to: x1, by: 2).filter { lined(st.y0, $0) && lined(st.y1, $0) }.count
+          return Double(n) >= 0.6 * Double((x1 - x0 + 1) / 2)
+        }
+      }
+      // nothing before a line's opening clef is a bar
+      func beforeClef(_ b: Double) -> Bool {
+        syms.contains { s in
+          s.fam == "clef" && s.p >= 0.3 && b - sp <= s.box.0 && s.box.0 <= b + 3 * sp
+            && S.contains { st in st.y0 - sp <= s.cy && s.cy <= st.y1 + sp }
+        }
+      }
+      // a multi-bar rest the detector missed is music too (looked for past the clef and key, whose ink can run
+      // along the middle line)
+      func empty(_ a: Double, _ b: Double) -> Bool {
+        !music.contains { a <= $0.cx && $0.cx <= b }
+          && !(S.contains { MultiRests.inBar(mask, $0, from: start(a, b), to: b) } && staffed(start(a, b), b)
+            && (a != left || !beforeClef(b)))
+      }
+      func emptyBar(_ a: Double, _ b: Double) -> Bool {
+        b - start(a, b) >= wideEmptyBarSp * sp && (b != right || closed(right)) && staffed(start(a, b), b)
+          && (a != left || !beforeClef(b))
+      }
+      while xs.count > 2 && empty(xs[xs.count - 2], xs[xs.count - 1]) && !emptyBar(xs[xs.count - 2], xs[xs.count - 1]) {
+        xs.remove(at: xs.count - 2)
+      }
+      while xs.count > 2 && empty(xs[0], xs[1]) && !emptyBar(xs[0], xs[1]) { xs.remove(at: 1) }
       // past the last bar line, a courtesy clef, key or meter for the next line: never a bar of its own, even when
       // the detector reads a meter's C as a whole note
       if xs.count > 2 && xs[xs.count - 1] - xs[xs.count - 2] < courtesyMaxSp * sp { xs.remove(at: xs.count - 2) }

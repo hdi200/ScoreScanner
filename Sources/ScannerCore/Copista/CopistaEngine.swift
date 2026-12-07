@@ -117,15 +117,20 @@ extension Copista {
     let detector: Detector
     let evidence: Evidence
     let classId: [String: Int]
+    let models: URL
+    /// The page text model, loaded the first time a page shows a multi-bar rest whose number must be read.
+    private var textModel: LocalChordReader.Model??
 
     init(models: URL) throws {
+      self.models = models
       meta = try Meta.load(models)
       detector = try Detector(models: models, meta: meta)
       evidence = try Evidence(models: models, meta: meta)
       classId = Dictionary(uniqueKeysWithValues: meta.classes.enumerated().map { ($1, $0) })
     }
 
-    func read(_ page: Gray, title: String = "", carriedMeter: String? = nil, progress: (String) -> Void = { _ in }) throws -> Page {
+    func read(_ page: Gray, title: String = "", carriedMeter: String? = nil, carriedClef: String? = nil,
+              carriedKey: Int? = nil, progress: (String) -> Void = { _ in }) throws -> Page {
       progress("Finding staff lines")
       var page = page
       let lines = inkLines(page)
@@ -164,9 +169,16 @@ extension Copista {
       }
       rd.castanets = castanets
       rd.slashBars = Slashes.bars(page, rd)
+      rd.multiRestCounts = try MultiRests.counts(page, rd, mask: mask) { image in
+        if textModel == nil {
+          textModel = .some(LocalChordReader.available(models: models)
+            ? try? LocalChordReader.Model(models: models, file: LocalChordReader.textModelFile) : nil)
+        }
+        return try textModel??.read(image)
+      }
       rd.bareKeyStaves = Writer.bareKeyStaves(rd, mask: mask)
       progress("Writing the score")
-      return Page(xml: ScoreValidityMusicXML.repaired(Tidy.apply(Writer.write(rd, title: title, carriedMeter: carriedMeter))), reading: rd, detections: dets,
+      return Page(xml: ScoreValidityMusicXML.repaired(Tidy.apply(Writer.write(rd, title: title, carriedMeter: carriedMeter, carriedClef: carriedClef, carriedKey: carriedKey))), reading: rd, detections: dets,
                   imgsz: imgsz)
     }
   }
