@@ -54,6 +54,9 @@ public struct AppleScoreTextAnalysis: Codable, Sendable {
   public var partAbbreviations: [String]? = nil
   /// The lyrics read under the staves, each on its note; nil when the reader does not look for them.
   public var lyrics: [ScoreLyric]? = nil
+  /// What the first page prints about how its parts are written: "concert" ("Concert Score", "Score in C") or
+  /// "transposed" ("Transposed Score"); nil when it says neither. Read on this device only.
+  public var printedPitch: String? = nil
 }
 
 /// One syllable of a lyric and the note it is sung on.

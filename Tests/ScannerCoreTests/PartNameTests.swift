@@ -22,10 +22,10 @@ struct PartNameTests {
     return DocumentScanResult(xml: xml, rawXML: xml, seconds: 1, staffCount: keys.count, repairedMeasures: 0, pageCount: 1)
   }
 
-  private func transposes(_ names: [String], keys: [Int]) throws -> [String?] {
+  private func transposes(_ names: [String], keys: [Int], printed: String? = nil) throws -> [String?] {
     let result = try ScoreMetadataMusicXML.insertingRecognizedContent(
       title: nil, composer: nil, arranger: nil, partNames: names, partAbbreviations: [], staffText: [],
-      into: score(keys: keys))
+      printedPitch: printed, into: score(keys: keys))
     return try XMLNode.parse(result.xml).all("part").map {
       $0.first("measure")?.first("attributes")?.first("transpose")?.first("chromatic")?.text
     }
@@ -103,7 +103,7 @@ struct PartNameTests {
   @Test func theInstrumentAndItsTranspositionAreWritten() throws {
     let result = try ScoreMetadataMusicXML.insertingRecognizedContent(
       title: nil, composer: nil, arranger: nil, partNames: ["Violin I", "Clarinet in B♭", "Melody"],
-      partAbbreviations: ["Vln. I", "Cl.", ""], staffText: [], into: score(parts: 3))
+      partAbbreviations: ["Vln. I", "Cl.", ""], staffText: [], into: score(keys: [-2, 0, -2]))
     let root = try XMLNode.parse(result.xml)
     let parts = root.first("part-list")!.all("score-part")
     #expect(parts[0].children.map(\.tag) == ["part-name", "part-abbreviation", "score-instrument"])
@@ -129,14 +129,43 @@ struct PartNameTests {
     #expect(t == [nil, nil, nil])
   }
 
-  @Test func keySignaturesSayNothingWithoutSharpsOrFlats() throws {
-    // no key signatures anywhere: a printed key still counts, a saxophone is in its usual key, a plain trumpet stays
-    let t = try transposes(["Clarinet in B♭", "Alto Saxophone", "Trumpet", "Violin"], keys: [0, 0, 0, 0])
-    #expect(t == ["-2", "-9", nil, nil])
-    // a saxophone part on its own
+  @Test func aScoreInCThroughoutIsAtConcertPitch() throws {
+    // no key signatures anywhere and no word on the page: a tonal chart in C at concert pitch, whatever the names
+    let t = try transposes(["Clarinet in B♭", "Alto Saxophone", "Tenor Sax", "Trumpet", "Violin"], keys: [0, 0, 0, 0, 0])
+    #expect(t == [nil, nil, nil, nil, nil])
+    // a saxophone part on its own is printed transposed, in C or not
     #expect(try transposes(["Alto Sax"], keys: [2]) == ["-9"])
+    #expect(try transposes(["Tenor Sax"], keys: [0]) == ["-14"])
     // a clarinet a minor third below the strings is in A
     #expect(try transposes(["Clarinet", "Violin"], keys: [-3, 0]) == ["-3", nil])
+  }
+
+  @Test func hornsOfDifferentPitchesInOneKeyAreAtConcertPitch() throws {
+    // no part sounds as written: an E♭ alto and a B♭ tenor and trumpet in one key are printed at concert pitch
+    #expect(try transposes(["Alto Sax", "Tenor Sax", "Trumpet"], keys: [-3, -3, -3]) == [nil, nil, nil])
+    // transposed, they stand a fifth apart, each its usual interval above one concert key (E♭; C): a plain
+    // "Trumpet" is then a B♭ one
+    #expect(try transposes(["Alto Sax", "Tenor Sax", "Trumpet"], keys: [0, -1, -1]) == ["-9", "-14", "-2"])
+    #expect(try transposes(["Alto Sax", "Tenor Sax", "Trumpet"], keys: [3, 2, 2]) == ["-9", "-14", "-2"])
+    // keys that agree on no concert key leave the names to decide
+    #expect(try transposes(["Alto Sax", "Tenor Sax", "Trumpet"], keys: [1, 2, -1]) == ["-9", "-14", nil])
+    // B♭ instruments alone in one key say nothing (transposed, they share it)
+    #expect(try transposes(["Tenor Sax", "Trumpet in B♭"], keys: [-1, -1]) == ["-14", "-2"])
+  }
+
+  @Test func aPrintedConcertOrTransposedScoreDecidesWhereKeysCannot() throws {
+    // in C throughout: the page's word decides
+    #expect(try transposes(["Alto Saxophone", "Trumpet in B♭", "Piano"], keys: [0, 0, 0], printed: "concert")
+      == [nil, nil, nil])
+    #expect(try transposes(["Alto Saxophone", "Trumpet", "Piano"], keys: [0, 0, 0], printed: "transposed")
+      == ["-9", "-2", nil])
+    // key signatures still win over the words
+    #expect(try transposes(["Alto Sax", "Piano", "Bass"], keys: [1, -2, -2], printed: "concert") == ["-9", nil, nil])
+    #expect(LocalTextReader.printedPitch(["Arr. by Sammy Nestico", "SCORE IN C"]) == "concert")
+    #expect(LocalTextReader.printedPitch(["Concert Score"]) == "concert")
+    #expect(LocalTextReader.printedPitch(["Transposed Score"]) == "transposed")
+    #expect(LocalTextReader.printedPitch(["Score in Concert Bb"]) == nil)
+    #expect(LocalTextReader.printedPitch(["for Concert Band"]) == nil)
   }
 
   @Test func instrumentNamesInsideLongerNames() {

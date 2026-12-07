@@ -59,6 +59,7 @@ enum LocalTextReader {
     var headerLines: [Phrase] = []
     var headerUsed: [Box] = []
     var headerMarks: [Phrase] = []
+    var printed: String?
     var partLabel: String?
     let chordBoxes = firstChords.map { Box(x0: $0.x0, y0: $0.y0, x1: $0.x1, y1: $0.y1) }
     if header && first.miny > sp {
@@ -77,6 +78,7 @@ enum LocalTextReader {
       metadata = found.metadata
       headerUsed = found.used
       headerMarks = found.marks
+      printed = printedPitch((headerLines + partChords).map(\.text))
       // a part printed on its own names its instrument at the top left ("Bass", "Piano"): the part's name, and
       // not staff text
       if let label = (headerLines + partChords).sorted(by: { ($0.box.y0, $0.box.x0) < ($1.box.y0, $1.box.x0) })
@@ -300,7 +302,23 @@ enum LocalTextReader {
     return AppleScoreTextAnalysis(
       route: route, routeNote: nil, metadata: metadata?.isEmpty == true ? nil : metadata,
       initialTimeSignature: nil, staffText: readings, seconds: Date().timeIntervalSince(start),
-      partNames: names?.long, partAbbreviations: names?.short, lyrics: lyrics)
+      partNames: names?.long, partAbbreviations: names?.short, lyrics: lyrics, printedPitch: printed)
+  }
+
+  /// A score's printed word on how its parts are written: "concert" ("Concert Score", "Score in C", "C Score",
+  /// "Concert Pitch", German "klingend"), "transposed" ("Transposed Score", "transponiert"), else nil.
+  static func printedPitch(_ lines: [String]) -> String? {
+    for line in lines {
+      let text = line.lowercased()
+      if text.range(of: #"\btranspos(ed|ing)\s+score|\btransponiert"#, options: .regularExpression) != nil {
+        return "transposed"
+      }
+      if text.range(of: #"\bconcert\s+(score|pitch)\b|\bscore\s*\(?\s*in\s+c\b|\bc\s+score\b|\bklingend"#,
+                    options: .regularExpression) != nil {
+        return "concert"
+      }
+    }
+    return nil
   }
 
   // MARK: lyrics

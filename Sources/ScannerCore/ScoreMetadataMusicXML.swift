@@ -67,13 +67,13 @@ public enum ScoreMetadataMusicXML {
   public static func insertingRecognizedContent(
     title: String?, composer: String?, arranger: String?, tempo: ScoreHeaderTempo? = nil,
     partNames: [String] = [], partAbbreviations: [String] = [], staffText: [ScoreTextDirection],
-    into result: DocumentScanResult
+    printedPitch: String? = nil, into result: DocumentScanResult
   ) throws -> DocumentScanResult {
     let mapped = try mappedDirections(onePerSystem(staffText.filter { !repeatsHeaderTempo($0, tempo) }), score: result.xml)
     func write(_ data: Data) throws -> Data {
       try inserting(
         title: title, composer: composer, arranger: arranger, tempo: tempo, partNames: partNames,
-        partAbbreviations: partAbbreviations, directions: mapped, into: data)
+        partAbbreviations: partAbbreviations, printedPitch: printedPitch, directions: mapped, into: data)
     }
     var written = DocumentScanResult(
       xml: try write(result.xml), rawXML: try write(result.rawXML),
@@ -142,7 +142,7 @@ public enum ScoreMetadataMusicXML {
 
   private static func inserting(
     title: String?, composer: String?, arranger: String?, tempo: ScoreHeaderTempo?, partNames: [String] = [],
-    partAbbreviations: [String] = [],
+    partAbbreviations: [String] = [], printedPitch: String? = nil,
     directions: [MappedDirection], into data: Data
   ) throws -> Data {
     let root = try XMLNode.parse(data)
@@ -154,14 +154,18 @@ public enum ScoreMetadataMusicXML {
     if let composer { insertCreator(composer, type: "composer", into: root) }
     if let arranger { insertCreator(arranger, type: "arranger", into: root) }
     if title != nil || composer != nil || arranger != nil { insertCredits(into: root) }
-    insertPartNames(partNames, abbreviations: partAbbreviations, into: root)
+    insertPartNames(partNames, abbreviations: partAbbreviations, printedPitch: printedPitch, into: root)
     insertTempo(tempo, into: root)
     insertDirections(directions, into: root)
     insertPlaybackJumps(into: root)
     return Data(("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" + root.serialized()).utf8)
   }
 
-  private static func insertPartNames(_ names: [String], abbreviations: [String], into root: XMLNode) {
+  /// `printedPitch`: what the page prints about how the parts are written ("concert", "transposed"), for where
+  /// key signatures cannot tell.
+  private static func insertPartNames(
+    _ names: [String], abbreviations: [String], printedPitch: String? = nil, into root: XMLNode
+  ) {
     let parts = root.first("part-list")?.all("score-part") ?? []
     guard !parts.isEmpty else { return }
     // no names read: still each part's transposition from its key
@@ -182,7 +186,26 @@ public enum ScoreMetadataMusicXML {
     let commonest = Dictionary(grouping: concertKeys, by: { $0 }).max { a, b in
       (a.value.count, -abs(a.key)) < (b.value.count, -abs(b.key))
     }
-    let concert = commonest?.key
+    var concert = commonest?.key
+    // no part that sounds as written: transposing parts of different pitches (an E♭ alto, a B♭ tenor or trumpet, a
+    // horn in F) printed in one key with sharps or flats are at concert pitch, as transposed they stand a fifth or
+    // more apart. (In C throughout, keys tell nothing: an atonal score is printed so transposed too.) Transposed,
+    // each stands its usual interval above one concert key, which they then agree on.
+    if concert == nil {
+      let usual = parts.indices.compactMap { k in found[k].flatMap { InstrumentSounds.usualFifths($0.sound) }.map { ($0, fifths[k]) } }
+      let below = usual.map { (($0.1 - $0.0) % 12 + 18) % 12 - 6 }   // the concert key each would be transposed
+      if Set(usual.map(\.0)).count >= 2, let key = usual.first?.1 {
+        if key != 0, usual.allSatisfy({ $0.1 == key }) {
+          concert = key
+        } else if let c = below.first, below.allSatisfy({ $0 == c }) {
+          concert = c
+        }
+      }
+    }
+    // a score of several parts in C throughout that says nothing is taken as printed at concert pitch: a tonal
+    // chart in C is far commoner than an atonal one printed transposed. (A part alone in C is still transposed:
+    // parts are printed so.)
+    let printed = printedPitch ?? (parts.count >= 2 && fifths.allSatisfy { $0 == 0 } ? "concert" : nil)
     // a part whose name is not known, in a key a B♭, E♭ or F instrument would be written in against a concert key
     // two parts agree on: transposed (pitch right; the octave is the commoner instrument's, a trumpet's, an alto
     // sax's, a horn's). Drums carry no key and are left alone. Key signatures are compared, so clefs don't matter.
@@ -208,7 +231,7 @@ public enum ScoreMetadataMusicXML {
       }
       // the instrument the name stands for, so the part plays with its sound, transposed as its key shows
       guard part.first("score-instrument") == nil, let named = found[k], let id = part.attributes["id"] else { continue }
-      let found = InstrumentSounds.transposition(of: named, written: fifths[k], concert: concert)
+      let found = InstrumentSounds.transposition(of: named, written: fifths[k], concert: concert, printed: printed)
       let after = part.children.lastIndex { $0.tag == "part-name" || $0.tag == "part-abbreviation" } ?? at
       part.children.insert(
         XMLNode("score-instrument", attributes: ["id": "\(id)-I1"], children: [

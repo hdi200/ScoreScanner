@@ -133,6 +133,14 @@ enum InstrumentSounds {
     }
   }
 
+  /// How far a transposing instrument's printed key usually stands from the concert key, in fifths (2 for a B♭
+  /// trumpet or tenor sax, 3 for an E♭ alto, 1 for a horn in F); nil for one that sounds as written.
+  static func usualFifths(_ sound: String) -> Int? {
+    guard let family = byKey.first(where: { family, keys in sound == family || keys.contains { $0.sound == sound } })
+    else { return nil }
+    return family.value.first { $0.sound == sound }?.fifths ?? family.value.first?.fifths
+  }
+
   /// Whether a part playing `sound` sounds as written, so its key signature is the score's concert key.
   static func soundsAsWritten(_ sound: String) -> Bool {
     !sound.hasPrefix("drum.") && byKey[sound] == nil && sound != "wind.reed.saxophone"
@@ -141,15 +149,21 @@ enum InstrumentSounds {
 
   /// A part's instrument corrected by its key signature (`written`, in fifths) against the score's concert key
   /// (`concert`; nil when no part sounds as written). Key signatures tell only when one of the two has sharps or
-  /// flats: a score without any (atonal, or in C throughout) keeps the name's reading. Equal keys mean a score
-  /// printed at concert pitch, played as written.
-  static func transposition(of match: Match, written: Int, concert: Int?) -> Match {
+  /// flats: a score without any (atonal, or in C throughout) keeps the name's reading, unless the page says how its
+  /// parts are written (`printed`: "concert" or "transposed", as "Concert Score" or "Transposed Score"). Equal keys
+  /// mean a score printed at concert pitch, played as written.
+  static func transposition(of match: Match, written: Int, concert: Int?, printed: String? = nil) -> Match {
     let family = byKey.first { family, keys in
       match.sound == family || keys.contains { $0.sound == match.sound }
     }
     guard let (_, keys) = family else { return match }
     guard let concert, written != 0 || concert != 0 else {
-      // nothing to compare: a saxophone is in its usual key, anything else as its name says
+      // nothing to compare: as the page says how its parts are written
+      if printed == "concert" { return Match(sound: match.sound, name: match.name, transpose: nil) }
+      if printed == "transposed", match.transpose == nil, let k = keys.first(where: { $0.sound == match.sound }) ?? keys.first {
+        return Match(sound: k.sound, name: match.name, transpose: (k.diatonic, k.chromatic))
+      }
+      // else a saxophone is in its usual key, anything else as its name says
       guard match.transpose == nil, match.sound.hasPrefix("wind.reed.saxophone."), let k = keys.first else { return match }
       return Match(sound: k.sound, name: match.name, transpose: (k.diatonic, k.chromatic))
     }
