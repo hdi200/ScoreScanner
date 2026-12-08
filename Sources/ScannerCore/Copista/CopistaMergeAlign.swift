@@ -249,6 +249,8 @@ extension CopistaMerge {
                 for tag in ["key", "time"] { if let x = refAttributes?.first(tag) { a.children.append(x.copy()) } }
                 let own = opening[order[i]]!
                 for tag in ["staves", "clef"] { for x in own.all(tag) { a.children.append(x.copy()) } }
+              } else {
+                a.children += CopistaMerge.openingMeter(m)
               }
               c.children.append(a)
               turn(c)

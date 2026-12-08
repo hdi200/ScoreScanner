@@ -62,14 +62,33 @@ struct CopistaBarFitTests {
     return Copista.StaffBar(staff: 0, bar: 0, voices: v, dirs: [], marks: Copista.Marks(), state: state)
   }
 
-  @Test func aBarIsTakenFittedOnlyWhenEveryStaffFits() {
-    // as read, both hands hold a dotted whole (6 quarters) in a 9/8 bar (4.5)
-    let plain: [[[Copista.StaffBar?]]] = [[[staffBar(Q(6)), staffBar(Q(6))]]]
-    // the fit mends only the left hand: the right hand would be cut away, so the bar stays as read
-    let half: [[[Copista.StaffBar?]]] = [[[staffBar(Q(6)), staffBar(Q(4))]]]
-    #expect(W.fittedColumns(plain, half)[0][0][1]!.voices[1]![0].dur == Q(6))
-    // the fit mends both hands: the bar is taken fitted
-    let both: [[[Copista.StaffBar?]]] = [[[staffBar(Q(4)), staffBar(Q(4))]]]
-    #expect(W.fittedColumns(plain, both)[0][0].allSatisfy { $0!.voices[1]![0].dur == Q(4) })
+  @Test func anOverfullColumnIsAsLongAsItsMeter() {
+    // as read, both hands hold a dotted whole (6 quarters) in a 9/8 bar (4.5): the bar stays 9/8 long
+    let built: [[[Copista.StaffBar?]]] = [[[staffBar(Q(6)), staffBar(Q(6))]]]
+    #expect(W.columnLengths(built) == [Q(9, 2)])
+  }
+
+  @Test func twoMisreadValuesAreMendedTogether() {
+    // four notes on the four beats of a 4/4 bar, the first two read as halves: no one change fits, two do
+    let order = [note(0, type: "half", values: ["half": 0.7, "quarter": 0.29]),
+                 note(1, type: "half", values: ["half": 0.7, "quarter": 0.29]), note(2), note(3)]
+    fit(order)
+    #expect(order.map(\.typ) == ["quarter", "quarter", "quarter", "quarter"])
+    #expect(W.reach(order).end == Q(4))
+  }
+
+  @Test func aCutNoteEndsOnTheBarLineOrJustBefore() {
+    // a 4/4 voice: dotted half, then a half from beat 3 that runs a beat over: it ends on the bar line
+    let a = note(0, type: "half"); a.dots = 1; a.dur = Q(3)
+    let b = note(3, type: "half"); b.dur = Q(2)
+    #expect(W.cutsNotes([a, b], Q(4)))
+    let cut = W.chop([a, b], Q(4))
+    #expect(cut.map(\.typ) == ["half", "quarter"])
+    #expect(cut.last?.dur == Q(1))
+    // a note past the bar line goes; a run over that no single value ends on keeps its start
+    let c = note(0, type: "whole"); c.dur = Q(4)
+    let d = note(4, type: "quarter"); d.dur = Q(1)
+    #expect(W.chop([c, d], Q(4)).count == 1)
+    #expect(W.fitBelow(Q(5, 6))?.2 == Q(3, 4))
   }
 }

@@ -14,15 +14,6 @@ struct CopistaTidyTests {
     """
   }
 
-  @Test func meterGoesBeforeTheBarsFirstNote() throws {
-    // the bar's only attributes block sits after its notes (a clef for the next bar): the meter needs its own
-    let m = try XMLNode.parse(Data("<measure><note><rest/><duration>4</duration></note><attributes><clef><sign>F</sign></clef></attributes></measure>".utf8))
-    Copista.Tidy.setTime(m, 6, 4, id: nil)
-    #expect(m.children.first?.tag == "attributes")
-    #expect(m.children.first?.first("time")?.first("beats")?.text == "6")
-    #expect(m.children.last?.first("time") == nil)
-  }
-
   private func note(_ step: String, _ octave: Int, _ duration: Int, voice: Int, chord: Bool = false) -> String {
     "<note>\(chord ? "<chord></chord>" : "")<pitch><step>\(step)</step><octave>\(octave)</octave></pitch>"
       + "<duration>\(duration)</duration><voice>\(voice)</voice><type>quarter</type></note>"
@@ -75,8 +66,8 @@ struct CopistaTidyTests {
       + (triplet.map { $0.isEmpty ? "" : "<notations><tuplet type=\"\($0)\"></tuplet></notations>" } ?? "") + "</note>"
   }
 
-  @Test func anOverfullBarGetsItsOwnMeterAndTheNextBarReturns() throws {
-    // two 4/4 bars; the first holds nine eighths
+  @Test func anOverfullBarIsCutAtTheBarLineUnderItsOwnMeter() throws {
+    // two 4/4 bars; the first holds nine eighths: the ninth goes, no meter is made for the bar
     let xml = """
       <?xml version="1.0" encoding="UTF-8"?>
       <score-partwise version="4.0"><part-list><score-part id="P1"><part-name>P</part-name></score-part></part-list>\
@@ -84,15 +75,13 @@ struct CopistaTidyTests {
       <beat-type>4</beat-type></time></attributes>\(String(repeating: eighth("C"), count: 9))</measure>\
       <measure number="2">\(String(repeating: eighth("D"), count: 8))</measure></part></score-partwise>
       """
-    let root = try XMLNode.parse(Data(Copista.Tidy.apply(xml).utf8))
+    let root = try XMLNode.parse(Data(ScoreValidityMusicXML.repaired(Copista.Tidy.apply(xml)).utf8))
     let measures = root.all("part")[0].all("measure")
-    let first = try #require(measures[0].first("attributes")?.first("time"))
-    #expect(first.first("beats")?.text == "9" && first.first("beat-type")?.text == "8")
-    #expect(first.attributes["id"]?.hasPrefix(Copista.Tidy.overflowID) == true)
+    let times = measures.flatMap { $0.all("attributes").compactMap { $0.first("time") } }
+    #expect(times.count == 1 && times[0].first("beats")?.text == "4")
     #expect(measures[0].all("direction").contains { $0.first("direction-type")?.first("words")?.text == "check bar" })
-    let second = try #require(measures[1].first("attributes")?.first("time"))
-    #expect(second.first("beats")?.text == "4" && second.first("beat-type")?.text == "4")
-    #expect(measures[0].all("note").count == 9)
+    #expect(measures[0].all("note").filter { $0.first("rest") == nil }.count == 8)
+    #expect(measures[1].all("note").count == 8)
   }
 
   @Test func aTripletGroupThatLostItsStartIsBracketedAgain() throws {

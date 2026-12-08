@@ -944,9 +944,8 @@ extension Copista {
         let read = order.map { ($0.typ, $0.dots, $0.tup) }
         if let sc = decodeRhythm(order, strict: strict, barLen: barLen) {
           score.append(sc)
-          if fitBar, let barLen,
-             let e = fitOneValue(order, read: read, strict: strict, barLen: barLen, score: sc) {
-            refit.insert(ObjectIdentifier(e))
+          if fitBar, let barLen {
+            for e in fitOneValue(order, read: read, strict: strict, barLen: barLen, score: sc) { refit.insert(ObjectIdentifier(e)) }
           }
         }
         var out: [Event] = []
@@ -1278,51 +1277,88 @@ extension Copista {
 
     /// The least a runner-up value or dot count must weigh for the bar fit to try it.
     static let runnerUpP = 0.05
+    /// The bar fit's search over two changes at once takes changes the model weighs at least this much, the
+    /// `pairTries` it weighs most of them.
+    static let pairP = 0.02, pairTries = 10
 
     /// A voice that runs past its bar's end is mostly one misread value: a quarter read for an eighth, a dot that
     /// is not there. Each note in turn takes its runner-up values and dot counts as the model weighs them (at least
     /// `runnerUpP`), and the rhythm is decoded again. The most believable reading that ends within the bar (decoded
-    /// fit plus the change's log weight against the reading it replaces), and no more overlapping than before, is
-    /// kept when it beats the overflowing one. Otherwise the voice stays as read, and the bar keeps its own meter
-    /// ("check bar"). A bar the decoder fitted only by making notes tuplets the model ruled out (below
+    /// fit plus the change's log weight against the reading it replaces), no more overlapping than before, and with
+    /// no tuplet the model ruled out, is kept when it beats the overflowing one; failing that, two changes at once. Otherwise the voice stays as read,
+    /// and what runs past the bar line is cut there ("check bar", `chop`). A bar the decoder fitted only by making notes tuplets the model ruled out (below
     /// `runnerUpP`) is overfull in disguise, and is tried the same way. `read`: each event's value, dots and tuplet
     /// as read, before decoding.
     @discardableResult
-    static func fitOneValue(_ order: [Event], read: [(String, Int, String)], strict: Bool, barLen: Q, score: Double) -> Event? {
+    static func fitOneValue(_ order: [Event], read: [(String, Int, String)], strict: Bool, barLen: Q, score: Double) -> [Event] {
       let before = reach(order)
       // the decoder can also squeeze an overfull bar by making notes tuplets the model ruled out
-      let forced = zip(order, read).contains { e, r in
-        guard e.tup != r.2, let tp = e.dist?.tup, let k = Vocab.tuplets.firstIndex(of: e.tup) else { return false }
-        return tp[k] < runnerUpP
+      func forced() -> Bool {
+        zip(order, read).contains { e, r in
+          guard e.tup != r.2, let tp = e.dist?.tup, let k = Vocab.tuplets.firstIndex(of: e.tup) else { return false }
+          return tp[k] < runnerUpP
+        }
       }
-      guard before.end > barLen || forced else { return nil }
+      guard before.end > barLen || forced() else { return [] }
       func restore() { for (e, r) in zip(order, read) { e.typ = r.0; e.dots = r.1; e.tup = r.2 } }
       var best: (i: Int, typ: String, dots: Int, total: Double)?
+      // every change the model weighs at least `pairP`, for the search over two changes
+      var weaker: [(i: Int, typ: String, dots: Int, cost: Double)] = []
       for (i, e) in order.enumerated()
       where e.grace == "none" && (e.kind == "note" || e.kind == "rest") && e.dist != nil {
-        var tries: [(String, Int, Double)] = []
+        var tries: [(String, Int, Double, Double)] = []
         if let vp = e.valueP {
           let now = max(vp[read[i].0] ?? 0, 1e-6)
-          for (t, p) in vp where t != read[i].0 && p >= runnerUpP { tries.append((t, read[i].1, log(p / now))) }
+          for (t, p) in vp where t != read[i].0 && p >= pairP { tries.append((t, read[i].1, log(p / now), p)) }
         }
         if let dp = e.dotsP, dp.indices.contains(read[i].1) {
           let now = max(dp[read[i].1], 1e-6)
-          for (d, p) in dp.enumerated() where d != read[i].1 && p >= runnerUpP { tries.append((read[i].0, d, log(p / now))) }
+          for (d, p) in dp.enumerated() where d != read[i].1 && p >= pairP { tries.append((read[i].0, d, log(p / now), p)) }
         }
-        for (t, d, cost) in tries.sorted(by: { ($0.0, $0.1) < ($1.0, $1.1) }) {
+        weaker += tries.map { (i, $0.0, $0.1, $0.2) }
+        for (t, d, cost, _) in tries.filter({ $0.3 >= runnerUpP }).sorted(by: { ($0.0, $0.1) < ($1.0, $1.1) }) {
           restore()
           e.typ = t; e.dots = d
           guard let sc = decodeRhythm(order, strict: strict, barLen: barLen) else { continue }
           let after = reach(order)
-          guard after.end <= barLen, after.overlaps <= before.overlaps else { continue }
+          guard after.end <= barLen, after.overlaps <= before.overlaps, !forced() else { continue }
           let total = sc + cost
           if total > score && (best == nil || total > best!.total) { best = (i, t, d, total) }
         }
       }
+      // No one change fits: two at once (a misread dot and a misread value in one bar), among the `pairTries`
+      // changes the model weighs most. Kept on the same terms: it must end within the bar and beat the reading
+      // that runs over. Only if none does is the bar cut.
+      var pair: (a: (i: Int, typ: String, dots: Int), b: (i: Int, typ: String, dots: Int))?
+      if best == nil {
+        let top = Array(weaker.sorted { $0.cost > $1.cost }.prefix(pairTries))
+        var bestPair = -Double.infinity
+        for x in top.indices {
+          for y in top.indices where y > x && top[y].i != top[x].i {
+            let a = top[x], b = top[y]
+            restore()
+            order[a.i].typ = a.typ; order[a.i].dots = a.dots
+            order[b.i].typ = b.typ; order[b.i].dots = b.dots
+            guard let sc = decodeRhythm(order, strict: strict, barLen: barLen) else { continue }
+            let after = reach(order)
+            guard after.end <= barLen, after.overlaps <= before.overlaps, !forced() else { continue }
+            let total = sc + a.cost + b.cost
+            if total > score && total > bestPair {
+              bestPair = total
+              pair = ((a.i, a.typ, a.dots), (b.i, b.typ, b.dots))
+            }
+          }
+        }
+      }
       restore()
       if let best { order[best.i].typ = best.typ; order[best.i].dots = best.dots }
+      if let pair {
+        order[pair.a.i].typ = pair.a.typ; order[pair.a.i].dots = pair.a.dots
+        order[pair.b.i].typ = pair.b.typ; order[pair.b.i].dots = pair.b.dots
+      }
       _ = decodeRhythm(order, strict: strict, barLen: barLen)
-      return best.map { order[$0.i] }
+      if let best { return [order[best.i]] }
+      return pair.map { [order[$0.a.i], order[$0.b.i]] } ?? []
     }
 
     static func decodeRhythm(_ order: [Event], strict: Bool, barLen: Q?) -> Double? {
@@ -1605,29 +1641,9 @@ extension Copista {
       return (starts, end)
     }
 
-    /// The bar fit (`fitOneValue`) mends one voice at a time, but a bar is one column across every staff: when
-    /// the other voices still run past the meter, the column's length vote can fall to the meter and `chop` would
-    /// cut those voices, dropping a chord no single value can shorten. So each column comes from the fitted build
-    /// only where every voice in it then ends within its meter; elsewhere the bar is written as read (a check bar,
-    /// its music whole). Both builds read the same events, so their shapes match.
-    static func fittedColumns(_ plain: [[[StaffBar?]]], _ fitted: [[[StaffBar?]]]) -> [[[StaffBar?]]] {
-      guard plain.count == fitted.count, zip(plain, fitted).allSatisfy({ $0.count == $1.count }) else { return plain }
-      var out = plain
-      for mi in 0..<(plain.map(\.count).max() ?? 0) {
-        let fits = fitted.allSatisfy { ms in
-          guard mi < ms.count else { return true }
-          return ms[mi].allSatisfy { st in
-            guard let st else { return true }
-            let len = timeLen(st.state.time)
-            return st.voices.values.allSatisfy { voiceStarts($0, len).1 <= len }
-          }
-        }
-        guard fits else { continue }
-        for p in out.indices where mi < out[p].count && out[p][mi].count == fitted[p][mi].count { out[p][mi] = fitted[p][mi] }
-      }
-      return out
-    }
-
+    /// Each column's length: its meter, or less where the bar is short (a pickup at the page's start printing the
+    /// meter, a bar before a final or repeat bar line). Never more: music past the meter that the bar fit could
+    /// not mend is cut (`chop`), not kept under a meter of the bar's own.
     static func columnLengths(_ built: [[[StaffBar?]]]) -> [Q?] {
       var out: [Q?] = []
       for mi in 0..<(built.map(\.count).max() ?? 0) {
@@ -1641,7 +1657,7 @@ extension Copista {
           for st in ms[mi] {
             guard let st else { continue }
             let n = st.voices.values.map { voiceStarts($0, barLen).1 }.max() ?? barLen
-            let key = short || st.voices.isEmpty ? n : max(n, barLen)
+            let key = short || st.voices.isEmpty ? min(n, barLen) : barLen
             if let at = votes.firstIndex(where: { $0.0 == key }) { votes[at].1 += 1 } else { votes.append((key, 1)) }
           }
         }
@@ -1659,6 +1675,27 @@ extension Copista {
         for dots in 0..<3 where t * (Q(2) - Q(1, 1 << dots)) == q { return (typ, dots) }
       }
       return nil
+    }
+
+    /// The longest plain value (dots allowed) no longer than `q`, down to a 32nd; nil if `q` is shorter.
+    static func fitBelow(_ q: Q) -> (String, Int, Q)? {
+      var best: (String, Int, Q)?
+      for (typ, t) in Vocab.typeQuarters where t >= Q(1, 8) {
+        for dots in 0..<3 {
+          let v = t * (Q(2) - Q(1, 1 << dots))
+          if v <= q && (best == nil || v > best!.2) { best = (typ, dots, v) }
+        }
+      }
+      return best
+    }
+
+    /// Whether cutting a voice at `cut` loses or shortens a note (not only rests): such a bar is marked "check bar".
+    static func cutsNotes(_ evs: [Event], _ cut: Q) -> Bool {
+      let (starts, _) = voiceStarts(evs, cut)
+      return zip(evs, starts).contains { e, s in
+        guard let s, e.kind == "note", e.grace == "none" else { return false }
+        return s >= cut || s + e.dur > cut
+      }
     }
 
     static func chop(_ evs: [Event], _ cut: Q) -> [Event] {
@@ -1679,9 +1716,13 @@ extension Copista {
         root = nil; shortened = false
         if s >= cut { dropped.append(e); continue }
         if s + length > cut {
-          let fit = (e.kind == "note" || e.kind == "rest") && (e.tup == "none" || e.tup == "other") ? fitValue(cut - s) : nil
+          // a note running over the bar line ends on it, or as near before it as one plain value can (a gap of
+          // rests after it): the note is still heard where it starts
+          let plainNote = (e.kind == "note" || e.kind == "rest") && (e.tup == "none" || e.tup == "other")
+          let fit = plainNote ? fitValue(cut - s).map { ($0.0, $0.1, cut - s) } ?? fitBelow(cut - s) : nil
           guard let fit else { dropped.append(e); continue }
-          e.typ = fit.0; e.dots = fit.1; e.dur = cut - s; e.beams = []
+          e.typ = fit.0; e.dots = fit.1; e.dur = fit.2; e.beams = []
+          if e.tup == "other" { e.tup = "none" }
           shortened = true
         }
         root = e
@@ -1733,7 +1774,8 @@ extension Copista {
     }
 
     // MARK: the page's meter
-    static func pageMeter(_ rd: Reading, _ build: (String?) -> [Double]) -> String? {
+    /// `extra`: meters also tried, at no less than `meterFloorP` of the reader's weight (a sign it was unsure of).
+    static func pageMeter(_ rd: Reading, extra: [String] = [], _ build: (String?) -> [Double]) -> String? {
       let L = rd.layout
       guard !L.systems.isEmpty else { return nil }
       let dists = L.systems[0].staves.compactMap { k -> [Double]? in
@@ -1742,7 +1784,7 @@ extension Copista {
       }
       guard !dists.isEmpty else { return nil }
       let p = (0..<dists[0].count).map { i in dists.reduce(0) { $0 + $1[i] } / Double(dists.count) }
-      let meters = Vocab.times.enumerated().compactMap { i, t -> (String, Q, Double)? in
+      var meters = Vocab.times.enumerated().compactMap { i, t -> (String, Q, Double)? in
         guard let t, t != "other" else { return nil }
         return (t, timeLen(t), p[i])
       }
@@ -1751,6 +1793,11 @@ extension Copista {
       var lengths: [(Q, String)] = []
       for m in Front.stableSorted(meters, by: { $0.2 > $1.2 }) where !lengths.contains(where: { $0.0 == m.1 }) && lengths.count < meterLengths {
         lengths.append((m.1, m.0))
+      }
+      for m in extra where m != "other" && m.contains("/") {
+        if let i = meters.firstIndex(where: { $0.0 == m }) { meters[i].2 = max(meters[i].2, meterFloorP * zz) }
+        else { meters.append((m, timeLen(m), meterFloorP * zz)) }
+        if !lengths.contains(where: { $0.0 == timeLen(m) }) { lengths.append((timeLen(m), m)) }
       }
       let runs = lengths.map { ($0.0, build($0.1)) }
       let n = runs.map(\.1.count).min()!
@@ -1823,6 +1870,78 @@ extension Copista {
       return out
     }
 
+    /// How sure the reader must be that a meter sign at a bar's start is real for the bar to count as printing one.
+    /// Below `real`: a printed 9/4 the reader had no name for came out at 0.35, and a mistaken sign costs little,
+    /// since the meter it starts must still be the one the bars after it add up to.
+    static let meterSignP = 0.25
+    /// The least weight a meter gets in the search at a printed sign when the reader's guess for the bar gives it
+    /// less: the meter the sign names and the one the bars add up to are evidence the reader's guess may lack.
+    static let meterFloorP = 0.02
+    /// At most this many printed signs on a page are weighed by rebuilding the page per meter; later ones take the
+    /// reader's (or the sign's) meter as it is. Each costs a few builds of the page.
+    static let maxMeterSearch = 12
+    /// A meter sign this much of whose box lies inside a clef's on the same staff and bar is part of the clef.
+    static let clefShareOfSign = 0.6
+
+    /// The time signatures printed at a bar's start, before its first note or rest: the meter the reader's class
+    /// names ("6/4", nil for none) and whether the reader is sure the sign is real. Nil when the bar prints none.
+    /// A sign after the bar's music is the courtesy one at a line's end, for the next line's first bar.
+    static func meterSigns(_ rd: Reading, _ staff: Int, _ bar: Int) -> [(meter: String?, real: Bool)]? {
+      let mine = rd.layout.syms.filter { $0.staff == staff && $0.bar == bar && rd.tok[$0.i] != nil }
+      let firstX = mine.filter { isReal(rd, $0.i) && ["note", "rest", "mRest", "multiRest"].contains(family(cls(rd, $0.i))) }
+        .map(\.cx).min() ?? .infinity
+      // a clef read as a meter too (the right half of an alto clef looks like 3/8) is the clef
+      let clefs = mine.filter { family(cls(rd, $0.i)) == "clef" }.map(\.box)
+      func inClef(_ b: Box) -> Bool {
+        let area = (b.2 - b.0) * (b.3 - b.1)
+        return area > 0 && clefs.contains { c in
+          let iw = min(b.2, c.2) - max(b.0, c.0), ih = min(b.3, c.3) - max(b.1, c.1)
+          return iw > 0 && ih > 0 && iw * ih >= clefShareOfSign * area
+        }
+      }
+      let signs = mine.filter { s in
+        family(cls(rd, s.i)) == "meterSig" && (rd.tok[s.i]?.realP ?? 0) >= meterSignP && s.cx < firstX && !inClef(s.box)
+      }
+      guard !signs.isEmpty else { return nil }
+      return signs.sorted { $0.p > $1.p }.map { (meterOfSign(cls(rd, $0.i)), isReal(rd, $0.i)) }
+    }
+
+    /// The meter most of `names` give, the first of them on a tie; nil for none.
+    static func mostNamed(_ names: [String]) -> String? {
+      names.max { a, b in
+        let ca = names.filter { $0 == a }.count, cb = names.filter { $0 == b }.count
+        return ca != cb ? ca < cb : names.firstIndex(of: a)! > names.firstIndex(of: b)!
+      }
+    }
+
+    /// "meterSig_6_4" is "6/4"; nil for a class naming no meter.
+    static func meterOfSign(_ c: String) -> String? {
+      let parts = c.split(separator: "_")
+      guard parts.count == 3, parts[0] == "meterSig", let a = Int(parts[1]), let b = Int(parts[2]), a > 0, b > 0,
+            b & (b - 1) == 0 else { return nil }
+      return "\(a)/\(b)"
+    }
+
+    /// The meter a bar this long is in, counted in quarters, eighths or sixteenths (9 quarters is "9/4").
+    static func meterOfLength(_ q: Q) -> String? {
+      for unit in [4, 8, 16] {
+        let beats = q * Q(unit, 4)
+        if beats.d == 1, beats.n > 0, beats.n <= 16 { return "\(beats.n)/\(unit)" }
+      }
+      return nil
+    }
+
+    /// The length most of the measures in `range` run to (their longest voice, in the meter they were built in).
+    static func mostReached(_ built: [[[StaffBar?]]], in range: Range<Int>) -> Q? {
+      var reaches: [Q: Int] = [:]
+      for b in range {
+        let reach = built.compactMap { b < $0.count ? $0[b] : nil }.joined().compactMap { $0 }
+          .flatMap { st in st.voices.values.map { voiceStarts($0, timeLen(st.state.time)).1 } }.max() ?? .zero
+        if reach > .zero { reaches[reach, default: 0] += 1 }
+      }
+      return reaches.max { a, b in a.value != b.value ? a.value < b.value : a.key > b.key }?.key
+    }
+
     /// Whether the page's first system prints a time signature at its start.
     static func openingPrinted(_ rd: Reading) -> Bool {
       guard let sy = rd.layout.systems.first else { return false }
@@ -1874,16 +1993,21 @@ extension Copista {
 
       let brackets = bracketMarks(rd)
       let repeats = repeatSigns(rd)
-      func build(_ opening: String?, fitBars: Bool = false) -> ([[[StaffBar?]]], [Double]) {
+      /// The page built in `opening`, its meter changing only at the measures `changes` names. Every part is in the
+      /// column's meter, a part that first appears mid-page too. Also each rhythm decode's fit and its measure.
+      func build(_ opening: String?, changes: [Int: String] = [:], fitBars: Bool = false)
+        -> ([[[StaffBar?]]], [Double], [Int]) {
         var built: [[[StaffBar?]]] = []
-        var fit: [Double] = []
+        var fit: [Double] = [], fitCols: [Int] = []
         for pl in plans {
           var state = [BarState](repeating: BarState(), count: pl.count)
           var first = [Bool](repeating: true, count: pl.count)
           var measures: [[StaffBar?]] = []
           // each staff's bars with music so far (a repeated bar counts as the bars it copies), for repeat signs
           var history = [[(events: [Event], slash: Bool)]](repeating: [], count: pl.count)
-          for (si, c) in columns {
+          var meterNow = opening
+          for (mi, (si, c)) in columns.enumerated() {
+            if let ch = changes[mi] { meterNow = ch }
             let sy = L.systems[si]
             var m: [StaffBar?] = []
             for (ki, pos) in pl.enumerated() {
@@ -1901,10 +2025,11 @@ extension Copista {
                 opensPage = false
               }
               state[ki] = barState(rd, staff, j, state[ki], first: opensPage, ensemble: plans.count >= 3)
-              if first[ki] {
-                first[ki] = false
-                if let opening { state[ki].time = opening }
-              }
+              first[ki] = false
+              // the meter changes only where a sign is printed (`changes`); the reader's own call for a bar can name
+              // a change nothing prints, or none where one is. A page no opening guess names keeps the reader's.
+              if meterNow == nil { meterNow = state[ki].time }
+              state[ki].time = meterNow!
               var (ev, dirs, marks) = events(rd, staff, j, clef: state[ki].clef, key: state[ki].key)
               for jj in bars {
                 marks.endings += brackets[staff]?[jj]?.endings ?? []
@@ -1938,8 +2063,10 @@ extension Copista {
                 marks.multirest = n
                 marks.expand = n
               }
+              let decoded = fit.count
               let vs = voices(ev, L.staves[staff].sp, singleStaffPart: pl.count == 1, barLen: timeLen(state[ki].time), score: &fit,
                               fitBar: fitBars)
+              fitCols += [Int](repeating: mi, count: fit.count - decoded)
               if !copies.isEmpty { history[ki] += copies } else if !ev.isEmpty { history[ki].append((ev, marks.slash)) }
               m.append(StaffBar(staff: staff, bar: j, voices: vs, dirs: dirs, marks: marks, state: state[ki]))
               if let ec = marks.endClef { state[ki].clef = ec }
@@ -1948,12 +2075,112 @@ extension Copista {
           }
           built.append(measures)
         }
-        return (built, fit)
+        return (built, fit, fitCols)
+      }
+
+      // Where the meter may change: measures (after the page's first) where some staff prints a time signature at
+      // the bar's start. First guess there: the reader's meter for the bar, else the one the sign names.
+      var signCols: [Int: (named: [String], sure: [String], prior: [Double])] = [:]
+      var changes: [Int: String] = [:]
+      for (mi, (si, c)) in columns.enumerated() where mi > 0 {
+        let sy = L.systems[si]
+        var named: [String] = [], sure: [String] = [], dists: [[Double]] = [], read: [String] = [], seen = false
+        for (k, staff) in sy.staves.enumerated() {
+          let cols = sy.columns[k]
+          guard let j = cols.indices.first(where: { cols[$0] == c }), let signs = meterSigns(rd, staff, j) else { continue }
+          seen = true
+          named += signs.compactMap(\.meter)
+          sure += signs.filter(\.real).compactMap(\.meter)
+          if let head = rd.tok[L.staves[staff].bars[j]], head.hasBarHeads {
+            if let p = head.timeP { dists.append(p) }
+            if let t = head.time, t != "other" { read.append(t) }
+          }
+        }
+        guard seen else { continue }
+        let prior = dists.isEmpty ? [] : (0..<dists[0].count).map { i in dists.reduce(0) { $0 + $1[i] } / Double(dists.count) }
+        signCols[mi] = (named, sure, prior)
+        if let guess = mostNamed(sure) ?? read.first ?? named.first { changes[mi] = guess }
       }
 
       let carried = carriedMeter.flatMap { m in Vocab.times.contains(m) && m != "other" ? m : nil }
-      let opening = carried != nil && !openingPrinted(rd) ? carried : pageMeter(rd) { build($0).1 }
-      let built = fittedColumns(build(opening).0, build(opening, fitBars: true).0)
+      // A page continuing the previous one keeps its meter, unless a sign at its start shows one the reader was
+      // unsure of: then that meter, the sign's, or the one the page's bars add up to, as the bars fit best.
+      let openingSigns = L.systems.first.map { sy in sy.staves.compactMap { meterSigns(rd, $0, 0) }.flatMap { $0 } } ?? []
+      let opening: String?
+      if let carried, !openingPrinted(rd) {
+        if openingSigns.isEmpty {
+          opening = carried
+        } else {
+          let upTo = changes.keys.min() ?? columns.count
+          let counted = mostReached(build(carried, changes: changes).0, in: 0..<upTo).flatMap { meterOfLength($0) }
+          let extra = [carried] + openingSigns.compactMap(\.meter) + [counted].compactMap { $0 }
+          opening = pageMeter(rd, extra: extra) { build($0, changes: changes).1 }
+        }
+      } else {
+        opening = pageMeter(rd) { build($0, changes: changes).1 }
+      }
+
+      // Each printed sign in turn: the meter the reader weighs most, the sign names, the bars after it add up to, or
+      // the one already in force, whichever the bars up to the next sign fit best (as the page's opening is chosen).
+      let signOrder = signCols.keys.sorted()
+      for (n, mi) in signOrder.enumerated() {
+        let before = changes.filter { $0.key < mi }.max { $0.key < $1.key }?.value ?? opening ?? "4/4"
+        guard n < maxMeterSearch else {
+          if changes[mi] == before { changes[mi] = nil }
+          continue
+        }
+        let end = n + 1 < signOrder.count ? signOrder[n + 1] : columns.count
+        let (named, sure, prior) = signCols[mi]!
+        // a sign the reader is sure of is the meter it names, whatever the bars after it add up to
+        if let m = mostNamed(sure) {
+          changes[mi] = m == before ? nil : m
+          continue
+        }
+        var unchanged = changes; unchanged[mi] = before
+        let plain = build(opening, changes: unchanged)
+        // the length most bars from the sign on run to, read in the meter before it
+        let counted = mostReached(plain.0, in: mi..<end).flatMap { meterOfLength($0) }
+        // the reader's weight for each meter at the sign, over the meters only (not "no change", not "other")
+        let z = Vocab.times.enumerated().reduce(0.0) { s, t in
+          t.element != nil && t.element != "other" && t.offset < prior.count ? s + prior[t.offset] : s
+        }
+        func weight(_ m: String) -> Double {
+          guard let i = Vocab.times.firstIndex(of: m), i < prior.count, z > 0 else { return meterFloorP }
+          return max(prior[i] / z, meterFloorP)
+        }
+        var candidates: [String] = []
+        var lengths = Set<Q>()
+        func add(_ m: String?) {
+          guard let m, m != "other", m.contains("/"), !lengths.contains(timeLen(m)) else { return }
+          lengths.insert(timeLen(m)); candidates.append(m)
+        }
+        add(before)
+        named.forEach { add($0) }
+        add(counted)
+        let ranked = Vocab.times.enumerated().compactMap { i, t -> (String, Double)? in
+          guard let t, t != "other", i < prior.count else { return nil }
+          return (t, prior[i])
+        }
+        for (m, _) in Front.stableSorted(ranked, by: { $0.1 > $1.1 }) where candidates.count < meterLengths { add(m) }
+        guard candidates.count > 1 else { changes[mi] = nil; continue }
+        let runs = candidates.map { m -> (String, [Double], [Int]) in
+          if m == before { return (m, plain.1, plain.2) }
+          var ch = changes; ch[mi] = m
+          let b = build(opening, changes: ch)
+          return (m, b.1, b.2)
+        }
+        let count = runs.map(\.1.count).min()!
+        var totals = runs.map { log(weight($0.0)) }
+        for i in 0..<count where runs.allSatisfy({ $0.2[i] == runs[0].2[i] }) && (mi..<end).contains(runs[0].2[i]) {
+          let best = runs.map { $0.1[i] }.max()!
+          for (r, run) in runs.enumerated() { totals[r] += max(run.1[i] - best, barVoteFloor) }
+        }
+        let pick = runs[totals.indices.max { totals[$0] < totals[$1] }!].0
+        changes[mi] = pick == before ? nil : pick
+      }
+      // The bar fit mends a voice that runs past its bar by changing a value or two the model weighed second; what
+      // still runs past is cut at the bar line (`chop`).
+      let built = build(opening, changes: changes, fitBars: true).0
 
       // ties: the next note of the voice on the same step and octave (this bar or the next)
       var pairs: [(Event, Event?, Bool)] = []
@@ -1986,12 +2213,17 @@ extension Copista {
 
       let barEnds = columnLengths(built)
       var allDurs = Set<Q>()
-      for measures in built {
+      // (part, measure) of each bar whose notes ran past its bar line and were cut: marked "check bar"
+      var cutBars = Set<[Int]>()
+      for (p, measures) in built.enumerated() {
         for (mi, m) in measures.enumerated() {
           for st in m {
             guard let st else { continue }
             for v in st.voices.order {
-              if let cut = barEnds[mi] { st.voices[v] = chop(st.voices[v]!, cut) }
+              if let cut = barEnds[mi] {
+                if cutsNotes(st.voices[v]!, cut) { cutBars.insert([p, mi]) }
+                st.voices[v] = chop(st.voices[v]!, cut)
+              }
               allDurs.formUnion(st.voices[v]!.map(\.dur))
             }
           }
@@ -2058,7 +2290,8 @@ extension Copista {
             if mi == 0 { a.sub("divisions", div) }
             if mi == 0 || key != lastKey { a.sub("key").sub("fifths", key) }
             if (mi == 0 || time != lastTime) && time != "other" {
-              let printed = staves.contains { $0?.marks.meter == true }
+              // a change is only ever made at a printed sign, so it is shown even where the reader was unsure of it
+              let printed = staves.contains { $0?.marks.meter == true } || (mi > 0 ? signCols[mi] != nil : !openingSigns.isEmpty)
               meterShown = printed
               let t = a.sub("time", nil, printed ? [] : [("print-object", "no")])
               let bt = time.split(separator: "/")
@@ -2099,6 +2332,10 @@ extension Copista {
             if first.marks.left != nil { bl.sub("bar-style", "heavy-light") }
             if let span = spanFrom[mi] { bl.sub("ending", nil, [("number", span.number), ("type", "start")]) }
             if first.marks.left != nil { bl.sub("repeat", nil, [("direction", "forward")]) }
+          }
+          if cutBars.contains([n, mi]) {
+            let d = meas.sub("direction", nil, [("placement", "above")])
+            d.sub("direction-type").sub("words", "check bar")
           }
           let opening = mi == 0 && first.marks.meter
           let keepShort = opening || shortRight.contains(first.marks.right ?? "")

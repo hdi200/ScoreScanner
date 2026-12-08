@@ -73,8 +73,12 @@ enum CopistaMerge {
           for (k, m) in ref.enumerated() {
             numbers[i] += 1
             let c = XMLNode("measure", attributes: ["number": "\(numbers[i])"])
-            if k == 0 { c.children.append(XMLNode("attributes", children: [XMLNode("divisions", text: divisions)])) }
-            if k == 0 { turn(c) }
+            if k == 0 {
+              let a = XMLNode("attributes", children: [XMLNode("divisions", text: divisions)])
+              a.children += openingMeter(m)
+              c.children.append(a)
+              turn(c)
+            }
             if k > 0, ref[k].first("print")?.attributes["new-system"] == "yes" {
               c.children.insert(XMLNode("print", attributes: ["new-system": "yes"]), at: 0)
             }
@@ -127,8 +131,10 @@ enum CopistaMerge {
 
   /// A silent bar standing in for a part the page leaves out takes the page's meter and key changes from the bar
   /// it stands beside: kept in the page's opening meter, a 5/4 rest in a 4/4 bar is a bar MuseScore refuses.
+  /// Its divisions changes too, since its rest is that bar's length counted in them: 18 of the bar's 12 a quarter
+  /// is a dotted quarter, 18 of 3072 a length no note value spells.
   static func carryMeter(from m: XMLNode, into c: XMLNode) {
-    let changes = m.all("attributes").flatMap { a in a.children.filter { $0.tag == "key" || $0.tag == "time" } }
+    let changes = m.all("attributes").flatMap { a in a.children.filter { ["divisions", "key", "time"].contains($0.tag) } }
     guard !changes.isEmpty else { return }
     let a = XMLNode("attributes", children: changes.map { x in
       let copy = x.copy()
@@ -137,6 +143,17 @@ enum CopistaMerge {
     })
     let at = c.children.firstIndex { $0.tag != "print" } ?? c.children.count
     c.children.insert(a, at: at)
+  }
+
+  /// The meter a page's first bar states, for the silent bar standing in for a part the page leaves out: a meter
+  /// change at the page turn holds for every part (`dropRestated` takes it out again where it changes nothing).
+  /// The key stays the part's own: a transposing part's differs.
+  static func openingMeter(_ m: XMLNode) -> [XMLNode] {
+    m.all("attributes").compactMap { $0.first("time") }.prefix(1).map { x in
+      let copy = x.copy()
+      copy.attributes["id"] = nil      // XML ids stay unique
+      return copy
+    }
   }
 
   /// The meter a page's score ends in ("3/4"), to carry into the next page.

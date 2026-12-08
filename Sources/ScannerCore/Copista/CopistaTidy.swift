@@ -46,7 +46,6 @@ extension Copista {
           if bracketTuplets(m, divisions: divisions) { changed = true }
         }
       }
-      if overflowMeters(root) { changed = true }
       guard changed else { return xml }
       return "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" + root.serialized()
     }
@@ -123,129 +122,10 @@ extension Copista {
       note.attributes["print-object"] = "no"
     }
 
-    /// The `id` given to a time signature written for a bar that holds more than its meter, so the meter carried
-    /// to the next page skips it.
+    /// The `id` older builds gave a time signature written for a bar that held more than its meter, so the meter
+    /// carried to the next page skips it. Such bars are now cut at the bar line instead (`Writer.chop`,
+    /// `ScoreValidityMusicXML`); the id is still recognised in scores written before.
     static let overflowID = "scan-overflow"
-
-    /// A bar that holds more music than its time signature (a misread rhythm, or a meter change the reader missed)
-    /// gets a time signature of its own length, with "check bar" above it, and the next bar returns to the meter. Staves that
-    /// stop short fill the rest of the bar with ordinary rests. Nothing is cut; the odd meter shows where to look.
-    /// A bar whose length no time signature can state (a stray triplet's worth over) is left as it is.
-    static func overflowMeters(_ root: XMLNode) -> Bool {
-      let parts = root.all("part").map { $0.all("measure") }
-      guard let count = parts.map(\.count).min(), count > 0 else { return false }
-      // each part's divisions and the meter its music is in, bar by bar, as written
-      var divisions = [Int](repeating: 1, count: parts.count)
-      var meters = [(Int, Int)](repeating: (4, 4), count: parts.count)
-      var plan: [(index: Int, beats: Int, beatType: Int, meters: [(Int, Int)])] = []
-      for i in 0..<count {
-        var nominal: [Int] = [], reaches: [Int] = []
-        for (p, measures) in parts.enumerated() {
-          let m = measures[i]
-          for a in m.all("attributes") {
-            if let d = a.first("divisions"), let v = Int(d.text), v > 0 { divisions[p] = v }
-            if let t = a.first("time"), let b = Int(t.first("beats")?.text ?? ""), let bt = Int(t.first("beat-type")?.text ?? ""),
-               b > 0, bt > 0 { meters[p] = (b, bt) }
-          }
-          nominal.append(divisions[p] * 4 * meters[p].0 / meters[p].1)
-          reaches.append(m.attributes["implicit"] == "yes" ? 0 : reach(m))
-        }
-        // one divisions value on the page, and some part runs past its bar
-        guard Set(divisions).count == 1, let div = divisions.first,
-              let longest = reaches.max(), zip(reaches, nominal).contains(where: { $0 > $1 }) else { continue }
-        // the meter stating that length, counted in the bar's own beat unit when it can be (12/8 in a 9/8 song)
-        let unit = meters.first?.1 ?? 4
-        guard let beatType = ([unit] + [4, 8, 16, 32]).first(where: { (longest * $0) % (4 * div) == 0 }) else { continue }
-        var beats = longest * beatType / (4 * div), unitUsed = beatType
-        // 8/8 reads as 4/4; a compound count (12/8, 9/8) keeps its eighths
-        while unitUsed > 4, beats % 2 == 0, beats % 3 != 0 { beats /= 2; unitUsed /= 2 }
-        guard beats > 0, beats <= 32 else { continue }
-        plan.append((i, beats, unitUsed, meters))
-      }
-      guard !plan.isEmpty else { return false }
-      let flagged = Set(plan.map(\.index))
-      for (i, beats, beatType, before) in plan {
-        for (p, measures) in parts.enumerated() {
-          let m = measures[i], div = divisions[p]
-          let length = beats * 4 * div / beatType
-          setTime(m, beats, beatType, id: "\(overflowID)-\(p + 1)-\(i + 1)")
-          if reach(m) > div * 4 * before[p].0 / before[p].1 {
-            let words = XMLNode("direction", attributes: ["placement": "above"], children: [
-              XMLNode("direction-type", children: [XMLNode("words", text: "check bar")])])
-            m.children.insert(words, at: (m.children.lastIndex { $0.tag == "attributes" || $0.tag == "print" } ?? -1) + 1)
-          }
-          fill(m, to: length)
-          // the bar after returns to the meter, unless it states one of its own or is itself flagged
-          if i + 1 < measures.count, !flagged.contains(i + 1) {
-            let next = measures[i + 1]
-            if !next.all("attributes").contains(where: { $0.first("time") != nil }) {
-              setTime(next, before[p].0, before[p].1, id: nil)
-            }
-          }
-        }
-      }
-      return true
-    }
-
-    /// A time signature at the start of a bar, in its attributes (made if the bar has none), in MusicXML order.
-    static func setTime(_ m: XMLNode, _ beats: Int, _ beatType: Int, id: String?) {
-      // the bar's opening attributes: a meter in a block after its first note (a clef change for the next bar)
-      // would start only after this bar
-      let attrs: XMLNode
-      let firstSound = m.children.firstIndex { ["note", "backup", "forward"].contains($0.tag) } ?? m.children.count
-      if let a = m.children[..<firstSound].first(where: { $0.tag == "attributes" }) { attrs = a } else {
-        attrs = XMLNode("attributes")
-        m.children.insert(attrs, at: (m.children.lastIndex { $0.tag == "print" } ?? -1) + 1)
-      }
-      attrs.children.removeAll { $0.tag == "time" }
-      let time = XMLNode("time", attributes: id.map { ["id": $0] } ?? [:], children: [
-        XMLNode("beats", text: "\(beats)"), XMLNode("beat-type", text: "\(beatType)")])
-      let order = ["footnote", "level", "divisions", "key"]
-      let at = (attrs.children.lastIndex { order.contains($0.tag) } ?? -1) + 1
-      attrs.children.insert(time, at: at)
-    }
-
-    /// Every staff of the bar carried on to `length` with rests: a whole-bar rest is stretched, any other staff that
-    /// stops short gets a gap in its first voice, which importers fill with rests.
-    static func fill(_ m: XMLNode, to length: Int) {
-      var ends: [String: Int] = [:], firstVoice: [String: String] = [:]
-      var cursor = 0
-      for c in m.children {
-        let d = Int(c.first("duration")?.text ?? "") ?? 0
-        let staff = c.first("staff")?.text ?? "1"
-        switch c.tag {
-        case "backup": cursor -= d
-        case "forward":
-          cursor += d
-          ends[staff] = max(ends[staff] ?? 0, cursor)
-          if firstVoice[staff] == nil, let v = c.first("voice")?.text { firstVoice[staff] = v }
-        case "note":
-          if firstVoice[staff] == nil, let v = c.first("voice")?.text { firstVoice[staff] = v }
-          if c.first("rest")?.attributes["measure"] == "yes" {
-            c.first("duration")?.text = "\(length)"
-            cursor += length
-            ends[staff] = max(ends[staff] ?? 0, cursor)
-            continue
-          }
-          if c.first("chord") == nil && c.first("grace") == nil { cursor += d }
-          ends[staff] = max(ends[staff] ?? 0, cursor)
-        default: break
-        }
-      }
-      let at = m.children.lastIndex { $0.tag != "barline" }.map { $0 + 1 } ?? m.children.count
-      var added: [XMLNode] = []
-      for staff in ends.keys.sorted() {
-        guard let end = ends[staff], end < length else { continue }
-        if cursor > end { added.append(XMLNode("backup", children: [XMLNode("duration", text: "\(cursor - end)")])) }
-        if cursor < end { added.append(XMLNode("forward", children: [XMLNode("duration", text: "\(end - cursor)")])) }
-        var fw = [XMLNode("duration", text: "\(length - end)")]
-        if let v = firstVoice[staff] { fw.append(XMLNode("voice", text: v)) }
-        if m.children.contains(where: { $0.first("staff") != nil }) { fw.append(XMLNode("staff", text: staff)) }
-        added.append(XMLNode("forward", children: fw))
-        cursor = length
-      }
-      m.children.insert(contentsOf: added, at: at)
-    }
 
     /// Written values, in quarters, a note can be given: whole down to 64th, plain or dotted.
     static let values: [(quarters: Double, type: String, dots: Int)] = [

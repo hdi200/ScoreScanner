@@ -1,8 +1,9 @@
 import Foundation
 
 /// Last, deterministic serialization guard. This does not choose a different model reading: pitches, onsets
-/// and sounding lengths survive. Bad tuplets are respelled, missing time gets rests, and an overfull bar keeps
-/// its music under an explicit "check bar" meter. `apply` throws rather than return an unchecked repair; the
+/// and sounding lengths survive within the bar. Bad tuplets are respelled and missing time gets rests. A bar
+/// holding more than its meter is cut at the bar line, marked "check bar" when a note was lost or shortened;
+/// no meter is ever invented for it. `apply` throws rather than return an unchecked repair; the
 /// scanner calls `repaired`, which keeps the score as written when a repair cannot finish, so a scan never fails
 /// here.
 enum ScoreValidityMusicXML {
@@ -357,12 +358,46 @@ enum ScoreValidityMusicXML {
     return result
   }
 
-  static func repair(_ bar: Bar, length: Q, resize: Bool) throws {
+  /// The bar cut at `length`: what starts at or after it goes, what runs over it ends on it (its tie onward
+  /// dropped). A note that cannot end exactly there in the bar's divisions goes too. Also whether a note (not a
+  /// rest) was lost or shortened.
+  static func trimmed(_ bar: Bar, to length: Q) -> (Bar, Bool) {
+    var out = bar, lost = false
+    for (key, groups) in bar.lines {
+      var kept: [Group] = []
+      for var g in groups {
+        let sounding = g.nodes.contains { $0.first("rest") == nil && $0.first("grace") == nil }
+        if g.start >= length {
+          if sounding { lost = true }
+          continue
+        }
+        if g.end > length {
+          let ticks = (length - g.start) * Q(bar.divisions)
+          if sounding { lost = true }
+          guard ticks.d == 1, ticks.n > 0 else { continue }
+          g.duration = length - g.start
+          for n in g.nodes where n.first("grace") == nil {
+            set(n, "duration", String(ticks.n))
+            n.children.removeAll { $0.tag == "tie" && $0.attributes["type"] == "start" }
+            n.first("notations")?.children.removeAll { $0.tag == "tied" && $0.attributes["type"] == "start" }
+          }
+        }
+        kept.append(g)
+      }
+      out.lines[key] = kept
+    }
+    out.reach = min(bar.reach, length)
+    return (out, lost)
+  }
+
+  static func repair(_ bar: Bar, length: Q, cut: Bool) throws {
     // Extra resolution permits tied plain values and exact tuplet rests without decimal divisions.
     let div = bar.divisions * 256
     guard div > 0 && div < 100_000_000 else { throw ScannerError.invalid("MusicXML validity: divisions too large") }
     let lines = try pack(bar.lines, divisions: bar.divisions)
-    var prefix: [XMLNode] = [], tail: [XMLNode] = []
+    // `late`: attributes at or past the bar line (a cut bar's, or a meter for the next bar) go after the notes,
+    // where MuseScore takes them for the next bar, so they never lengthen this one
+    var prefix: [XMLNode] = [], late: [XMLNode] = [], tail: [XMLNode] = []
     for (pos, original) in bar.metadata {
       let c = original.copy()
       if c.tag == "barline" { if c.attributes["location"] == "left" { prefix.append(c) } else { tail.append(c) }; continue }
@@ -379,7 +414,8 @@ enum ScoreValidityMusicXML {
         prefix.append(c)
       } else if c.tag == "attributes" {
         remove(c, ["divisions"])
-        if pos > .zero {
+        if pos > .zero && pos >= length { late.append(c) }
+        else if pos > .zero {
           prefix += [XMLNode("forward", children: [XMLNode("duration", text: try ticks(pos, div))]), c,
             XMLNode("backup", children: [XMLNode("duration", text: try ticks(pos, div))])]
         } else { prefix.append(c) }
@@ -389,13 +425,7 @@ enum ScoreValidityMusicXML {
     if let a = prefix.first(where: { c in c.tag == "attributes" && bar.metadata.contains(where: { $0.0 == .zero && $0.1.tag == "attributes" }) }) { attributes = a }
     else { attributes = XMLNode("attributes"); prefix.insert(attributes, at: 0) }
     attributes.children.insert(XMLNode("divisions", text: String(div)), at: 0)
-    if resize {
-      remove(attributes, ["time"])
-      let beatType = [bar.meter.1, 4, 8, 16, 32, 64, 128].first { (length * Q($0, 4)).d == 1 }!
-      let time = XMLNode("time", attributes: ["id": "scan-overflow-validity"], children: [
-        XMLNode("beats", text: String((length * Q(beatType, 4)).n)), XMLNode("beat-type", text: String(beatType))])
-      let index = attributes.children.firstIndex { ["staves", "part-symbol", "instruments", "clef", "staff-details", "transpose", "directive", "measure-style"].contains($0.tag) } ?? attributes.children.count
-      attributes.children.insert(time, at: index)
+    if cut {
       if !bar.metadata.contains(where: { $0.1.first("direction-type")?.first("words")?.text == "check bar" }) {
         prefix.append(XMLNode("direction", children: [XMLNode("direction-type", children: [XMLNode("words", text: "check bar")])]))
       }
@@ -405,7 +435,7 @@ enum ScoreValidityMusicXML {
       if i > 0 { written.append(XMLNode("backup", children: [XMLNode("duration", text: try ticks(length, div))])) }
       written += try canonical(lines[key]!, length: length, oldDivisions: bar.divisions, divisions: div, key: key)
     }
-    bar.node.children = written + tail
+    bar.node.children = written + late + tail
   }
 
   /// The serialized repair must retain every original attack (including grace notes) and the full sounding
@@ -467,9 +497,12 @@ enum ScoreValidityMusicXML {
       if length == .zero { length = Q(first.meter.0 * 4, first.meter.1) }
       // MuseScore rounds non-binary measure lengths to 1/128 whole notes. Pad upwards, never truncate a note.
       if (length * Q(32)).d != 1 { let scaled = length * Q(32); length = Q((scaled.n + scaled.d - 1) / scaled.d, 32) }
-      let resize = length > Q(first.meter.0 * 4, first.meter.1) && first.node.attributes["implicit"] != "yes"
+      // a bar holding more than its meter is cut at the bar line (a pickup marked implicit too)
+      let nominal = Q(first.meter.0 * 4, first.meter.1)
+      let cut = length > nominal
+      if cut { length = nominal }
       for (p, part) in snapshots.enumerated() where i < part.count {
-        let bar = part[i]
+        let (bar, lost) = cut ? trimmed(part[i], to: length) : (part[i], false)
         let bad = bar.lines.contains { !failures($0.value, length: length, divisions: bar.divisions).isEmpty }
         let outside = bar.metadata.contains { pos, c in
           guard c.tag == "direction" || c.tag == "harmony" else { return false }
@@ -477,8 +510,8 @@ enum ScoreValidityMusicXML {
           return at < .zero || at > length
         }
         let voices = Dictionary(grouping: bar.lines.keys, by: \.staff).values.contains { $0.count > 4 }
-        guard bad || outside || voices || resize else { continue }
-        try repair(bar, length: length, resize: resize); changed = true
+        guard bad || outside || voices || cut else { continue }
+        try repair(bar, length: length, cut: lost); changed = true
         // Restore inherited divisions and the printed meter at the next bar, using the immutable snapshot.
         if i + 1 < part.count {
           let next = parts[p][i + 1], original = part[i + 1]
@@ -486,11 +519,6 @@ enum ScoreValidityMusicXML {
           if let existing = original.metadata.first(where: { $0.0 == .zero && $0.1.tag == "attributes" })?.1 { a = existing }
           else { a = XMLNode("attributes"); next.children.insert(a, at: 0) }
           if a.first("divisions") == nil { a.children.insert(XMLNode("divisions", text: String(original.divisions)), at: 0) }
-          if resize && !next.all("attributes").contains(where: { $0.first("time") != nil }) {
-            let t = XMLNode("time", children: [XMLNode("beats", text: String(original.meter.0)), XMLNode("beat-type", text: String(original.meter.1))])
-            let index = a.children.firstIndex { !["divisions", "key"].contains($0.tag) } ?? a.children.count
-            a.children.insert(t, at: index)
-          }
         }
         let check = try parse(bar.node, divisions: bar.divisions * 256, meter: bar.meter)
         guard check.lines.allSatisfy({ failures($0.value, length: length, divisions: check.divisions).isEmpty }),

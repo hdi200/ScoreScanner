@@ -14,13 +14,20 @@ struct ScoreValidityMusicXMLTests {
       (mark.isEmpty ? "" : "<notations><tuplet type=\"\(mark)\"/></notations>") + extra + "</note>"
   }
   @Test func meterAfterTheNotesStartsAtTheNextBar() throws {
-    // a 6/4 written beside an end-of-bar clef change: MuseScore reads this bar as 4/4, so its 6/4 of notes is long
+    // a 6/4 written beside an end-of-bar clef change: MuseScore reads this bar as 4/4, so its 6/4 of notes is
+    // cut at the 4/4 bar line (no meter is made for it), and the next bar holds its 6/4 whole
     let late = "<attributes><time><beats>6</beats><beat-type>4</beat-type></time><clef><sign>F</sign><line>4</line></clef></attributes>"
     let xml = score("<measure number=\"1\">\(attributes)\(note(duration: 72, type: "whole", tuplet: false, extra: "<dot/>"))\(late)</measure>" +
       "<measure number=\"2\">\(note(duration: 72, type: "whole", tuplet: false, extra: "<dot/>"))</measure>")
-    let m = try XMLNode.parse(ScoreValidityMusicXML.apply(xml)).first("part")!.first("measure")!
-    let opening = m.children.prefix { $0.tag != "note" }.filter { $0.tag == "attributes" }
-    #expect(opening.contains { $0.first("time")?.first("beats")?.text == "6" })
+    let bars = try XMLNode.parse(ScoreValidityMusicXML.apply(xml)).first("part")!.all("measure")
+    let opening = bars[0].children.prefix { $0.tag != "note" }.filter { $0.tag == "attributes" }
+    #expect(!opening.contains { $0.first("time")?.first("beats")?.text == "6" })
+    let first = try ScoreValidityMusicXML.parse(bars[0], divisions: 12 * 256, meter: (4, 4))
+    #expect(first.reach == Copista.Q(4))
+    #expect(bars[0].all("direction").contains { $0.first("direction-type")?.first("words")?.text == "check bar" })
+    // the 6/4 is written after the notes, for the next bar
+    #expect(bars[0].children.last { $0.tag == "attributes" }?.first("time")?.first("beats")?.text == "6")
+    #expect(bars[1].all("note").count == 1)
   }
   @Test func pageJoinDropsRestatedClefsKeyAndMeter() throws {
     func page(_ clef: String) -> Data {
@@ -55,6 +62,41 @@ struct ScoreValidityMusicXMLTests {
     let root = try XMLNode.parse(xml)
     #expect(root.all("part").count == 3)
     #expect(root.all("part").allSatisfy { $0.all("measure").count == 3 })
+  }
+
+  @Test func aPartAPageLeavesOutKeepsThePagesMetersAndBarLengths() throws {
+    typealias Q = Copista.Q
+    // page 2 shows only the first part: 4/4 at its start, then 3/8 counted in other divisions (12 a quarter after
+    // 3072, as a repaired bar leaves them). The second part's silent bars change meter and divisions with it.
+    func page(_ parts: Int, _ bars: [(div: Int, time: String?, quarters: Q)]) -> Data {
+      let list = (0..<parts).map { #"<score-part id="P\#($0 + 1)"><part-name>Part</part-name></score-part>"# }.joined()
+      let body = (0..<parts).map { k in
+        #"<part id="P\#(k + 1)">"# + bars.enumerated().map { i, b -> String in
+          let time = b.time.map { t in "<time><beats>\(t.split(separator: "/")[0])</beats><beat-type>\(t.split(separator: "/")[1])</beat-type></time>" } ?? ""
+          let clef = i == 0 ? "<clef><sign>G</sign><line>2</line></clef>" : ""
+          let ticks = b.quarters * Q(b.div)
+          return #"<measure number="\#(i + 1)"><attributes><divisions>\#(b.div)</divisions>\#(time)\#(clef)</attributes>"# +
+            "<note><rest/><duration>\(ticks.n)</duration><voice>1</voice></note></measure>"
+        }.joined() + "</part>"
+      }.joined()
+      return Data("<score-partwise><part-list>\(list)</part-list>\(body)</score-partwise>".utf8)
+    }
+    let pages = [page(2, [(1, "3/4", Q(3))]), page(1, [(3072, "4/4", Q(4)), (12, "3/8", Q(3, 2))])]
+    func check(_ xml: Data) throws {
+      let filler = try XMLNode.parse(xml).all("part")[1].all("measure")
+      var div = 1, meters: [String] = [], lengths: [Q] = []
+      for m in filler {
+        for a in m.all("attributes") {
+          if let d = a.first("divisions") { div = Int(d.text)! }
+          if let t = a.first("time") { meters.append("\(t.first("beats")!.text)/\(t.first("beat-type")!.text)") }
+        }
+        lengths.append(m.all("note").reduce(Q.zero) { $0 + Q(Int($1.first("duration")!.text)!, div) })
+      }
+      #expect(meters == ["3/4", "4/4", "3/8"])
+      #expect(lengths == [Q(3), Q(4), Q(3, 2)])
+    }
+    try check(CopistaMerge.combine(pages))
+    try check(CopistaMerge.combine(pages, labels: [["Flute", "Oboe"], ["Flute"]]).0)
   }
 
   @Test func validFileIsByteIdentical() throws {
